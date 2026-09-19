@@ -730,6 +730,101 @@ settle is the question underneath: a fully ported scene reaches a third of a
 unit of 255 between backends, so whatever the other two families' residuals are
 made of, it is not the node path being unable to reproduce a frame.
 
+### Nothing disposed the node renderer, and fiber's teardown cannot
+
+`unmountComponentAtNode` is the whole of what React Three Fiber does when a
+`<Canvas>` goes away, and the whole of what it does to the renderer is three
+optional calls (`@react-three/fiber@9.7.0`):
+
+```js
+state.gl?.renderLists?.dispose?.()
+state.gl?.forceContextLoss?.()
+if (state.gl?.xr) state.xr.disconnect()
+```
+
+**`WebGPURenderer` has none of those three properties**, so all three are no-ops
+and `renderer.dispose()` — the only thing that reaches `device.destroy()` — was
+never called by anybody. On the classic renderer the same code works, because
+`forceContextLoss()` exists there, which is why this was invisible until
+`every-visitor`.
+
+This app remounts its canvas per world AND per form edit, so the count climbs
+with use. Measured against a production build by wrapping
+`GPUAdapter.requestDevice()` and `GPUDevice.destroy()` and driving the reported
+sequence — open the create form, switch to forest, edit two fields, switch to
+ocean, back to universe, edit again:
+
+| | devices requested | devices destroyed |
+| --- | --- | --- |
+| before | 11 | **0** |
+| after | 9 | **8** |
+
+Eight of nine, and the ninth is the renderer on screen. `NodeRendererRelease`
+is what calls it; it schedules the disposal and then asks whether the document
+still holds the canvas, because a React remount runs the same cleanup and must
+not take the device the next mount is about to use.
+
+**A guard that had never decided anything became live with it.**
+`isUnexpectedDeviceLoss` exists so an ordinary teardown does not read as a
+driver failure — and until disposal existed, no `GPUDevice.lost` promise had
+ever resolved, so it had never run. It now runs on every world change.
+
+### Two renderers were being built on one canvas, and only one of them was sized
+
+Fiber's `<Canvas>` calls `root.configure({...})` from a layout effect with **no
+dependency array**, so it runs after every render. `configure()` is `async` and
+decides whether to build a renderer with `if (!state.gl)`, reading a state
+snapshot captured BEFORE its `await`. Any re-render while the renderer is still
+being built therefore races a second `configure()` past that check.
+
+The window here is not small: a dynamic import of a second copy of three, an
+adapter request and `init()`. **A production build loses this race on an
+ordinary re-render** — it was found through StrictMode's double-mount, which
+makes it certain, but it is not a development-only fault.
+
+Both renderers then call `context.configure()` on the same canvas, and only the
+one whose `state.setSize` moved fiber's store is ever given a size. The other
+keeps the `CanvasTarget` defaults of 300x150 it read off a fresh `<canvas>`, and
+every frame it submits is rejected whole:
+
+```txt
+GPUValidationError: The depth stencil attachment [TextureView of Texture
+"depthBuffer"] size (width: 300, height: 150) does not match the size of the
+other attachments' base plane (width: 3200, height: 1662).
+```
+
+**1124 of them in one six-step pass over the create form** — 554 depth
+mismatches, 562 invalid command buffers following from those, 9 mismatched
+resolve targets. None of it throws, so every screenshot in the visual suite
+still passed. Memoising the build per canvas ELEMENT is the fix, and the element
+is the right key because it is what the two configures share and what a real
+remount changes.
+
+### A component that merely uses a cached texture must not dispose it
+
+`<Environment files={url} />` resolves through drei's `useEnvironment`, which is
+`useLoader` — a process-wide cache — and then disposes the result on unmount
+(`core/Environment.js:80`). So unmounting one forest disposes the texture every
+later forest is handed straight back out of that cache.
+
+On the node renderer that is not a cache miss, it is a corrupted frame.
+`PMREMNode` keeps its prefiltered map in a cache keyed per renderer and
+registers a dispose listener on the SOURCE texture, so one cached HDRI across
+several renderers means one listener each — and disposing it disposes the PMREM
+of the renderer currently drawing:
+
+```txt
+GPUValidationError: Destroyed texture [Texture "PMREM.cubeUv"] used in a submit.
+```
+
+React's ordering is what closes the trap rather than saving it: drei's disposal
+is a passive cleanup, while the arriving scene builds its PMREM in the render
+loop, so the new listener is registered first and the old mount's cleanup fires
+straight through it. `SharedHdriEnvironment` resolves the texture with the same
+cache and passes it as `map`, which routes drei to the branch that disposes
+nothing. Nothing leaks by leaving it alone: the GPU copy belongs to the
+renderer, and the renderer is now disposed in full when its canvas goes.
+
 ### Camera focus (NASA-Eyes style)
 
 Clicking a planet makes `CameraRig` lerp the `OrbitControls` target toward that

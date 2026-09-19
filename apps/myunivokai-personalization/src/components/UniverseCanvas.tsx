@@ -63,6 +63,8 @@ import {
 } from "@/features/scene-renderers/shared/rendererSelection";
 import { useWebGPUAdapterAvailability } from "@/features/scene-renderers/shared/useWebGPUAdapterAvailability";
 import { watchGraphicsDevice } from "@/features/scene-renderers/shared/graphicsDeviceLoss";
+import { NodeRendererRelease } from "@/features/scene-renderers/shared/NodeRendererRelease";
+import { nodeRendererForCanvas } from "@/features/scene-renderers/shared/nodeRendererOwnership";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
 
@@ -718,7 +720,21 @@ export function UniverseCanvas({
                   // of three, ~1 MB, and a static import would put it in the
                   // main bundle of every visitor to serve a harness that only
                   // runs on one machine.
-                  async (canvasProperties: Record<string, unknown>) => {
+                  async (canvasProperties: Record<string, unknown>) =>
+                    // ONE RENDERER PER CANVAS, and the wrapper is not a
+                    // convenience. Fiber's `configure()` decides whether to
+                    // build a renderer from a state snapshot it captured BEFORE
+                    // awaiting this factory, and it re-runs on every render —
+                    // so a re-render while THIS factory is still awaiting its
+                    // dynamic import races a second configure past that check
+                    // and builds a second `WebGPURenderer` on the same
+                    // `<canvas>`. Only one of the two is ever given a size, and
+                    // the driver then rejects every frame the other submits:
+                    // 1124 validation errors in one pass over the create form,
+                    // against a production build. See nodeRendererOwnership.ts,
+                    // which also explains who disposes the thing — the answer
+                    // used to be nobody.
+                    nodeRendererForCanvas(canvasProperties.canvas as HTMLCanvasElement, async () => {
                     // BOTH node modules, not just the renderer's, and this is
                     // the load-bearing half of `shared/nodeMaterials.ts`.
                     //
@@ -793,7 +809,7 @@ export function UniverseCanvas({
                       setGraphicsDeviceLost(true);
                     });
                     return renderer;
-                  }
+                  })
                 : {
                     preserveDrawingBuffer,
                     powerPreference: "high-performance",
@@ -815,6 +831,15 @@ export function UniverseCanvas({
                 back correctly and is what every visitor has while the flag is
                 off. Stage 0 of the graphics upgrade roadmap. */}
             {rendersWithNodePipeline ? <SceneStillBridge /> : null}
+            {/* THE ONLY THING THAT DISPOSES THE NODE RENDERER. Fiber's own
+                teardown calls `renderLists.dispose()`, `forceContextLoss()` and
+                an XR disconnect, and `WebGPURenderer` has none of the three —
+                so before this mounted, a canvas remount leaked its whole GPU
+                device, and this app remounts per world AND per form edit.
+                Measured at eleven devices requested and zero destroyed across
+                one pass over the create form. Not mounted on the classic path,
+                where `forceContextLoss()` exists and does the job. */}
+            {buildsNodeRenderer(rendererChoice) ? <NodeRendererRelease /> : null}
             <PlanetPositionTrackerContext.Provider value={planetPositionTrackerReference.current}>
             <TerrainHeightSamplerContext.Provider value={terrainHeightSamplerReference.current}>
               <Suspense fallback={<CanvasLoader />}>
