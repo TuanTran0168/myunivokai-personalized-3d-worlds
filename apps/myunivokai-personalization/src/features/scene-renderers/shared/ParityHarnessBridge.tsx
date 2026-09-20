@@ -3,7 +3,8 @@
 import { useEffect } from "react";
 import { useThree } from "@react-three/fiber";
 import { Vector3, WebGLCoordinateSystem, type Object3D } from "three";
-import { captureSceneStillAtNativeResolution } from "@/features/transitions/sceneStill";
+import { captureSceneStill, captureSceneStillAtNativeResolution } from "@/features/transitions/sceneStill";
+import { graphicsResidencyChange, readGraphicsResidency } from "./graphicsResidency";
 import { lastNodePipelineWarmUp } from "./nodePipelineWarmUp";
 import { sceneStillSource } from "./sceneStillCapture";
 import {
@@ -340,10 +341,55 @@ export function ParityHarnessBridge({ request }: { request: ParityHarnessRequest
       return readFrameCounts(info);
     };
 
+    /**
+     * WHAT ONE ARRIVAL STILL COSTS, AND WHETHER IT BUILDS PIPELINES.
+     *
+     * Phase 0 of
+     * `agent-system/research/webgpu-persistent-device-resource-lifecycle-research.md`.
+     * That report measured the capture at 7413 ms of a 10023 ms forest world
+     * change — after the destination was already drawn and revealed — and named
+     * a mechanism it could not yet prove: the capture draws the scene into a
+     * render target whose sample count, colour space and depth-stencil format
+     * differ from the canvas's, and all three are in three's pipeline cache key
+     * (`three.webgpu.js:85825-85854`), so every pipeline it touches is built a
+     * second time.
+     *
+     * A duration alone cannot tell that apart from a slow readback. The
+     * pipeline count can, and it is the number this exists to produce.
+     *
+     * `captureSceneStill` rather than `captureSceneStillAtNativeResolution`
+     * because the thing being measured is what a WORLD CHANGE pays, and that is
+     * the capped one `WorldTransition` calls.
+     */
+    const measureStillCaptureCost = async () => {
+      const sceneContainer = renderer.domElement.parentElement;
+      const before = readGraphicsResidency(renderer);
+      const startedAt = performance.now();
+      const still = await captureSceneStill(sceneContainer);
+      const captureMilliseconds = performance.now() - startedAt;
+      const after = readGraphicsResidency(renderer);
+      return {
+        captureMilliseconds: Math.round(captureMilliseconds),
+        capturedAPicture: still !== null,
+        capturedFromRenderTarget: sceneStillSource() !== null,
+        before,
+        after,
+        change: graphicsResidencyChange(before, after)
+      };
+    };
+
     const harness = {
       backend,
       redrawAtCurrentTime,
       captureSceneStillAsPngDataUrl,
+      measureStillCaptureCost,
+      /**
+       * What the renderer is holding right now. Read at call time rather than
+       * closed over, so a spec can difference two moments of its own choosing —
+       * a world's mount against its teardown, say, which is the leak question
+       * Phase 2 has to answer.
+       */
+      readGraphicsResidency: () => readGraphicsResidency(renderer),
       measureSustainedFrames,
       requestedRenderer: request.renderer,
       pinnedSeconds: request.pinnedSeconds,
