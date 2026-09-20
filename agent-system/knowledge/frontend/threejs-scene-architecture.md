@@ -605,9 +605,9 @@ things. Neither is a steady-state frame rate: the harness draws with
 `frameloop="never"` precisely so that it never measures one, and every page is a
 cold shader cache.
 
-### The asynchronous pipeline path exists on both backends, nothing asks for it, and asking broke the forest
+### The asynchronous pipeline path was asked for again, and the second ask worked on three families of four
 
-§26 Phase 13, built 2026-09-17 and **reverted 2026-09-18**. The correction above still stands — the
+§26 Phase 13, built 2026-09-17, **reverted 2026-09-18**, and **rebuilt 2026-09-20** for every family but the forest. The correction above still stands — the
 sentence "a backend with no async pipeline API to use" was wrong. three's WebGL backend holds
 `KHR_parallel_shader_compile` (`three.webgpu.js:71353`) and both backends branch on one array:
 
@@ -631,10 +631,57 @@ The likely mechanism is that `compileAsync` advances the node frame — `nodeFra
 `nodeFrame.update()` — and the node post chain's film grain is a function of `time`. That explains
 the direction and not the magnitude, so the debts were not re-recorded against it.
 
-**What this leaves.** A measured first-mount saving of roughly 45% on three fixtures of four, which
-the app cannot currently take, and a known reason why. Anyone re-introducing it needs the pixel
-delta explained first, and needs to run `scene-parity.spec.ts` rather than only
-`first-mount-cost.spec.ts` — which is exactly how this got to `staging` in the first place.
+**THE PIXEL DELTA WAS EXPLAINED ON 2026-09-20, AND THE WARM-UP IS BACK FOR THREE FAMILIES.**
+
+The named mechanism was right and is now proven. `Renderer.compileAsync` preserves its render tree
+with care — `renderId`, the render context, the object function, the compilation promises, all
+restored (`three.webgpu.js:60206-60213`) — and does not preserve the clock. Between saving and
+restoring it calls `nodeFrame.update()`, which is `frameId++`, `deltaTime` from `performance.now()`,
+`lastTime = now`, `time += deltaTime`. The node chain's film grain is
+`screenUV.mul( float( 1 ).add( time ) )`, so a warm-up re-rolls every grain sample.
+
+`compileWithoutAdvancingTheNodeClock` puts `frameId`, `renderId`, `time` and `deltaTime` back, and
+sets `lastTime` to NOW rather than to its old value — restoring the old one would charge the whole
+warm-up to the first real frame's delta, which is the same displacement arriving one frame later.
+
+| comparison | no warm-up | warm-up, clock advancing | warm-up, clock restored |
+| --- | --- | --- | --- |
+| universe · WebGPU against forceWebGL | 0.25 | **0.88** | **0.24** |
+| ocean-shallow · WebGPU against forceWebGL | 0.31 | — | 0.31 |
+| ocean-surface · WebGPU against forceWebGL | 0.02 | — | 0.02 |
+| **forest · WebGPU against forceWebGL** | **4.12** | — | **4.98** |
+
+**A SECOND EFFECT SURVIVES, ON THE FOREST ONLY, AND IT IS NOT THE GRAIN.** With the warm-up the
+forest's two node backends go from 4.12 to 4.98 of 255 against a tolerance of 4.532, worst block
+75.95 against 64.92. The forceWebGL leg is byte-stable either way — 17.55 against the classic
+renderer, both times — so it is the WEBGPU frame that changes. The grain would move both node legs
+together, so whatever this is, it is something else.
+
+So the forest keeps the synchronous path (`warmsUpNodePipelines` in `UniverseCanvas`) rather than
+the ratchet being loosened by 0.86 for an unexplained change. **The cost of that exception is that
+the family with the worst first mount is the one not getting the saving.**
+
+What the other three are worth, blocked main-thread time, measured 2026-09-20:
+
+| fixture | renderer | without | with | change |
+| --- | --- | --- | --- | --- |
+| universe | node · WebGL2 | 2731 ms | **1661 ms** | −39% |
+| universe | node · WebGPU | 982 ms | **657 ms** | −33% |
+| ocean, underwater | node · WebGL2 | 4866 ms | **2740 ms** | −44% |
+| ocean, underwater | node · WebGPU | 850 ms | **665 ms** | −22% |
+| ocean, above water | node · WebGL2 | 302 ms | 216 ms | −28% |
+| classic `WebGLRenderer` | every fixture | — | — | unchanged, no warm-up mounted |
+
+**It is not free in wall clock, and the trade is deliberate.** The warm-up itself takes 1.9 to 2.5
+seconds, and the canvas holds its frames until it settles — the universe's fallback goes from 832 ms
+to 1578 ms before its first registration. The scene arrives later and the main thread is free while
+it does, instead of arriving sooner and freezing the tab. For a page whose whole complaint was
+"loads extremely laggy and freezes", that is the right way round.
+
+**The route through `PassNode.compileAsync` is gone rather than fixed.** It ran before
+`PassNode.setup()` had given the pass's target its half-float type, the WebGL2 backend reused those
+pipelines, and the forest drew nothing at all. One route, for every family that gets a warm-up,
+through `renderer.compileAsync( scene, camera )`.
 
 ### The node path's equivalent of a chunk patch is a subclass, not a node assignment
 

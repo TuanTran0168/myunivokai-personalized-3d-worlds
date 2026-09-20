@@ -65,6 +65,7 @@ import { useWebGPUAdapterAvailability } from "@/features/scene-renderers/shared/
 import { watchGraphicsDevice } from "@/features/scene-renderers/shared/graphicsDeviceLoss";
 import { NodeRendererRelease } from "@/features/scene-renderers/shared/NodeRendererRelease";
 import { nodeRendererForCanvas } from "@/features/scene-renderers/shared/nodeRendererOwnership";
+import { NodePipelineWarmUpBridge } from "@/features/scene-renderers/shared/NodePipelineWarmUpBridge";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
 
@@ -441,6 +442,10 @@ export function UniverseCanvas({
   // the same render that swaps the canvas already sees isSceneReady=false,
   // so the veil covers the swap without a single black frame leaking through.
   const [lastReadyCanvasKey, setLastReadyCanvasKey] = useState<string | null>(null);
+  // THE SAME TRICK FOR THE PIPELINE WARM-UP, and for the same reason readiness
+  // uses it: a canvas that remounts must hold its frames again, and deriving
+  // that from the key means the render that swaps the canvas already knows.
+  const [lastWarmedCanvasKey, setLastWarmedCanvasKey] = useState<string | null>(null);
 
   const seed = String(scene?.seed ?? CANONICAL_FALLBACK_SEED);
   const backgroundColor = backgroundColorFromScene(scene);
@@ -581,6 +586,35 @@ export function UniverseCanvas({
   // key moves for anybody until a device is actually lost.
   const canvasRemountKey = `${seed}-${cameraPosition[1].toFixed(2)}-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}${rendererRemountSuffix(rendererDecision)}`;
   const isSceneReady = lastReadyCanvasKey === canvasRemountKey;
+  /**
+   * WHETHER THIS FAMILY GETS THE PIPELINE WARM-UP, AND THE FOREST DOES NOT.
+   *
+   * §26 Phase 13's warm-up was reverted on 2026-09-18 because it moved pixels,
+   * with one explanation named and not proven: `compileAsync` advances the node
+   * clock and the post chain's film grain is a function of `time`. **That
+   * explanation is now proven.** `compileWithoutAdvancingTheNodeClock` puts the
+   * clock back, and the universe's two node backends read 0.25 of 255 with the
+   * warm-up — the same number to the digit as without it, against the 0.88 that
+   * got it reverted. The ocean reads 0.31 and 0.02, also unchanged.
+   *
+   * **AND A SECOND EFFECT SURVIVED, ON ONE FAMILY.** With the warm-up the
+   * forest's two node backends go from 4.12 to **4.98** of 255 against a
+   * tolerance of 4.532, on a worst block of 75.95 against 64.92. The
+   * forceWebGL leg is identical either way (17.55 against the classic renderer,
+   * both times), so it is the WEBGPU frame that changes — which rules the grain
+   * out a second time, because the grain would move both node legs together.
+   *
+   * No explanation for it has been found, so the forest keeps the synchronous
+   * path rather than the ratchet being loosened by 0.86 to accommodate an
+   * unexplained change. That is the same rule the 2026-09-18 revert followed and
+   * it is the right one.
+   *
+   * The cost of this exception is that the family with the WORST first mount is
+   * the one not getting the saving. Whoever explains the forest's 0.86 gets to
+   * delete this constant, and `first-mount-cost` will show what it was worth.
+   */
+  const warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene;
+  const isWaitingForNodePipelines = warmsUpNodePipelines && lastWarmedCanvasKey !== canvasRemountKey;
 
   const introDurationSeconds = CAMERA_INTRO_DURATION_SECONDS_BY_ENTRY_MOTION[entryMotion];
   const titleCardName = entryMotion === "cinematic" ? scene?.sceneName?.trim() : undefined;
@@ -658,7 +692,18 @@ export function UniverseCanvas({
             // pixels differing, which is the harness failing its own stability
             // gate. As a prop, no frame the scene ever draws is one the harness
             // did not drive.
-            frameloop={parityHarness ? "never" : "always"}
+            // WHY THE FRAMES WAIT. `compileAsync` is the only route to either node
+            // backend's asynchronous pipeline path, and a frame drawn while it is
+            // in flight builds its own pipelines the synchronous way — which is
+            // the cost it exists to remove. So the loop is held until the warm-up
+            // settles, with a ceiling inside `warmUpNodePipelines` so a warm-up
+            // that never finishes becomes an ordinary first mount rather than a
+            // blank canvas.
+            //
+            // The harness's "never" wins over both, and must: it drives its own
+            // clock, and frames started by anything else are frames it did not
+            // pin.
+            frameloop={parityHarness || isWaitingForNodePipelines ? "never" : "always"}
             camera={{ position: cameraPosition, fov: cameraFieldOfView }}
             // The forest (sun through the canopy) and the ocean (a single key
             // light through water) both cast real shadows; universe scenes are
@@ -902,6 +947,12 @@ export function UniverseCanvas({
                     postProcessingProfile={deviceRenderProfile.postProcessing}
                   />
                 )}
+                {/* Last inside the boundary on purpose — its effect runs after
+                    its siblings have mounted, and a warm-up over a suspended
+                    tree would compile almost nothing and report success. */}
+                {warmsUpNodePipelines ? (
+                  <NodePipelineWarmUpBridge onSettled={() => setLastWarmedCanvasKey(canvasRemountKey)} />
+                ) : null}
                 <SceneReadySignal
                   onSceneReady={(graphicsBackend) => {
                     setLastReadyCanvasKey(canvasRemountKey);

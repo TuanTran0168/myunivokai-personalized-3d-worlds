@@ -368,8 +368,11 @@ const KNOWN_BACKEND_DIVERGENCE: readonly {
    *
    * **AND IT DOES NOT MAKE THE FALLBACK GOOD.** 10.5 s is still a multi-second
    * freeze against the classic renderer's 3.3 s. Phase 13's unattributed
-   * remainder — the leading hypothesis is texture upload — is what the asset
-   * pipeline stage is aimed at, and that is where the rest of this number goes.
+   * remainder is NOT texture upload, which was the standing hypothesis until
+   * 2026-09-20 and is ruled out by a number already in hand: WebGPU renders the
+   * same forest, from the same bytes, in 892 ms of blocked main thread. Whatever
+   * uploading those textures costs, it is inside that. See the architecture
+   * knowledge doc.
    *
    * **DELETE THIS ENTRY IF THE GATE IS REMOVED.** It is reversed by making
    * `backendAffordsAmbientOcclusion` return true, and the ratchet's
