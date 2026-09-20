@@ -556,6 +556,16 @@ const HARNESS_READY_TIMEOUT_MILLISECONDS = 90_000;
  */
 const SCENE_ARRIVAL_MILLISECONDS = 8_000;
 
+/**
+ * How long to wait for a node renderer's pipeline warm-up to report in.
+ *
+ * Above the app's own `NODE_PIPELINE_WARM_UP_CEILING_MILLISECONDS` of 10 s,
+ * because what is being waited for is a report that the ceiling itself
+ * guarantees will arrive — a warm-up that times out still settles, with the
+ * outcome recorded. This only has to outlast it.
+ */
+const WARM_UP_TIMEOUT_MILLISECONDS = 30_000;
+
 type ParityHarnessWindow = Window & {
   __parityHarness?: {
     backend: string;
@@ -563,6 +573,7 @@ type ParityHarnessWindow = Window & {
     pinnedSeconds: number;
     stepCount: number;
     advanceToPinnedTime: () => Promise<void>;
+    readPipelineWarmUp: () => { outcome: string; milliseconds: number } | null;
   };
 };
 
@@ -671,6 +682,36 @@ async function photographParityFrame(
   expect(backend, `${fixture.name} on ${renderer.query} landed on the wrong backend`).toBe(
     renderer.expectedBackend
   );
+
+  // AND WAIT FOR THE PIPELINE WARM-UP, which is not tidiness either.
+  //
+  // `nodePipelineWarmUp.ts` states the rule in its own header: the canvas holds
+  // its frames until the warm-up resolves "rather than racing it", because a
+  // frame drawn mid-warm-up builds its own pipelines through `render()`. Under
+  // this harness `frameloop` is "never" and the FRAMES ARE OURS — so the hold
+  // that protects every real visitor protects nothing here, and
+  // `advanceToPinnedTime()` was starting sixty frames into an in-flight
+  // `compileAsync` whenever the wait above was shorter than the warm-up.
+  //
+  // On the WebGPU backend, where pipeline creation is the asynchronous thing the
+  // warm-up exists to use, whether a given object's pipeline is ready when it is
+  // first drawn then depends on timing. That is a harness that photographs a
+  // different frame on different runs, which is the one property everything
+  // below depends on it not having. `first-mount-cost.spec.ts` already waits for
+  // exactly this; this file did not, and it is the file that decides whether a
+  // change moved any pixels.
+  //
+  // The classic leg has no warm-up to wait for and must not wait for one: the
+  // bridge is mounted only where a node renderer is being built. Neither does
+  // the forest, for a cost reason `warmsUpNodePipelines` in UniverseCanvas
+  // measures — waiting for a report that will never come would simply time out.
+  if (renderer.query !== "webgl" && fixture.name !== "forest-world") {
+    await page.waitForFunction(
+      () => (window as ParityHarnessWindow).__parityHarness?.readPipelineWarmUp() !== null,
+      undefined,
+      { timeout: WARM_UP_TIMEOUT_MILLISECONDS }
+    );
+  }
 
   await page.evaluate(() => (window as ParityHarnessWindow).__parityHarness!.advanceToPinnedTime());
 

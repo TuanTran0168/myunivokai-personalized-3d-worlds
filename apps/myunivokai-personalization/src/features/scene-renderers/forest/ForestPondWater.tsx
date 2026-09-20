@@ -16,11 +16,14 @@ import {
 import { randomFromSeed } from "@/lib/scene";
 import { createWaterOutline, type WaterOutline } from "./forestMath";
 import {
-  applyGerstnerSurfaceDisplacement,
+  applyPrecomputedGerstnerSurfaceDisplacement,
   createSurfaceDisplacement,
+  createSurfaceWaveTimeTerms,
+  surfaceWaveRestPhases,
   waterSurfaceRestGrid,
   waterSurfaceRingCount,
-  waterSurfaceTriangleIndices
+  waterSurfaceTriangleIndices,
+  writeSurfaceWaveTimeTerms
 } from "./forestWaterMath";
 import { applyDataTextureQuality } from "../shared/textureQuality";
 
@@ -197,6 +200,13 @@ type WaterSurfaceMesh = {
   restPositions: Float32Array;
   /** Per-vertex scale on the SIDEWAYS Gerstner shift only; guards against folding. */
   lateralScales: Float32Array;
+  /**
+   * Sine and cosine of every wave's phase at every vertex's REST position,
+   * computed once here so the frame loop needs no trigonometry at all. See the
+   * block above `surfaceWaveRestPhases` for the arithmetic and what it was
+   * costing.
+   */
+  restPhases: Float64Array;
 };
 
 /**
@@ -239,6 +249,7 @@ function buildWaterSurfaceMesh(radius: number, outline: WaterOutline, ringCount:
   }
 
   const indices = waterSurfaceTriangleIndices(ringCount);
+  const restPhases = surfaceWaveRestPhases(restPositions);
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(positions, 3));
   geometry.setAttribute("normal", new BufferAttribute(normals, 3));
@@ -246,7 +257,7 @@ function buildWaterSurfaceMesh(radius: number, outline: WaterOutline, ringCount:
   geometry.setAttribute("color", new BufferAttribute(colors, 3));
   geometry.setIndex(indices);
   geometry.computeBoundingSphere();
-  return { geometry, waveScales, restPositions, lateralScales };
+  return { geometry, waveScales, restPositions, lateralScales, restPhases };
 }
 
 /**
@@ -260,8 +271,11 @@ function displaceWaterSurface(
   waveScales: Float32Array,
   restPositions: Float32Array,
   lateralScales: Float32Array,
+  restPhases: Float64Array,
+  timeTerms: Float64Array,
   elapsedSeconds: number
 ): void {
+  writeSurfaceWaveTimeTerms(timeTerms, elapsedSeconds);
   const positionAttribute = geometry.getAttribute("position") as BufferAttribute;
   const normalAttribute = geometry.getAttribute("normal") as BufferAttribute;
   const positions = positionAttribute.array as Float32Array;
@@ -275,11 +289,11 @@ function displaceWaterSurface(
     const restX = restPositions[vertexIndex * 2];
     const restY = restPositions[vertexIndex * 2 + 1];
 
-    applyGerstnerSurfaceDisplacement(
+    applyPrecomputedGerstnerSurfaceDisplacement(
       displacement,
-      restX,
-      restY,
-      elapsedSeconds,
+      restPhases,
+      timeTerms,
+      vertexIndex,
       waveScales[vertexIndex],
       lateralScales[vertexIndex]
     );
@@ -315,7 +329,7 @@ type ForestPondWaterProps = {
 
 export function ForestPondWater({ radius, tintColor, shapeSeed, reflective = true }: ForestPondWaterProps) {
   const outline = useMemo(() => createWaterOutline(shapeSeed), [shapeSeed]);
-  const { geometry, waveScales, restPositions, lateralScales } = useMemo(
+  const { geometry, waveScales, restPositions, lateralScales, restPhases } = useMemo(
     // A pond does not need a lake's tessellation; scale rings with radius.
     () => buildWaterSurfaceMesh(radius, outline, waterSurfaceRingCount(radius)),
     [outline, radius]
@@ -330,13 +344,25 @@ export function ForestPondWater({ radius, tintColor, shapeSeed, reflective = tru
     return texture;
   }, []);
   const elapsedSecondsRef = useRef(0);
+  // One buffer for the whole surface's life. Eight sines and eight cosines are
+  // written into it per frame and then read by every vertex — see
+  // `surfaceWaveRestPhases` for why that is all the trigonometry a frame needs.
+  const timeTermsRef = useRef(createSurfaceWaveTimeTerms());
 
   useFrame((_, deltaTimeSeconds) => {
     // Clamped for the same reason the animals' clock is: one huge frame delta
     // after a stall would jump the wave phase and read as a glitch.
     elapsedSecondsRef.current += Math.min(deltaTimeSeconds, 1 / 15);
     const elapsedSeconds = elapsedSecondsRef.current;
-    displaceWaterSurface(geometry, waveScales, restPositions, lateralScales, elapsedSeconds);
+    displaceWaterSurface(
+      geometry,
+      waveScales,
+      restPositions,
+      lateralScales,
+      restPhases,
+      timeTermsRef.current,
+      elapsedSeconds
+    );
     normalTexture.offset.set(elapsedSeconds * PRIMARY_SCROLL_SPEED.x, elapsedSeconds * PRIMARY_SCROLL_SPEED.y);
   });
 

@@ -578,10 +578,34 @@ magnitude, which is why the debts were not re-recorded against it.
 **That experiment was run on 2026-09-20 and it half worked.** Restoring the node
 clock returns the universe to 0.24 of 255 against a recorded 0.25, and leaves
 the ocean at 0.31 and 0.02 — the grain explanation was right. The forest moved
-anyway, 4.12 to 4.98 over a tolerance of 4.532, with its forceWebGL leg
-byte-stable, so the change is in its WEBGPU frame and is not the grain. The
-warm-up therefore ships for every family but the forest, and **the forest is the
-one with the 10.3 s**. See the architecture knowledge doc for the full table.
+anyway, and the warm-up therefore ships for every family but the forest.
+
+**AND LATER THE SAME DAY THE FOREST'S EXCLUSION STOPPED BEING ABOUT PIXELS.**
+Part of its 4.98 was the harness racing the warm-up it never waited for; with
+the wait added it reads 4.60. What settles it is the cost: giving the forest a
+warm-up took its WebGL2 backend from **10524 ms of blocked main thread to
+22485 ms**, with the warm-up itself TIMING OUT at its 10 s ceiling, and pushed
+its WebGPU first frame from ~900 ms to 7089 ms. A warm-up that does not finish
+is not work skipped — the frames build every pipeline again afterwards and the
+tab pays twice.
+
+**So asynchronous compilation is NOT the forest's lever, and the plan should
+stop treating it as the one outstanding idea for that family.** What the same
+day's measurement points at instead: the forest reaches its first frame in
+473 ms on WebGPU and blocks for only 815 ms, and its next sixty frames still
+take 8171 ms of wall clock waiting on the driver. That is pipeline creation
+spread across the frames, and the cache for it lives on the `GPUDevice`, which
+this app destroys on every canvas remount — which is why the second switch to a
+family costs the same as the first. three.js supports sharing one device
+(`WebGPUBackend.init` takes `parameters.device`; `dispose()` destroys only a
+device it created). **It is blocked on resource teardown, not on plumbing:**
+`Renderer.dispose()` frees its maps through `DataMap.dispose()`, which assigns a
+fresh `WeakMap` and destroys no GPU texture or buffer, so a shared device trades
+a stall for unbounded GPU memory. Whoever takes it needs explicit per-renderer
+teardown and a way to measure GPU memory first. The other lever is fewer
+distinct materials, which is Stage 2 and Stage 5.
+
+See the architecture knowledge doc for the full tables.
 
 An earlier, unrelated measurement is easy to confuse with this and says the
 opposite: `compileAsync` on the CLASSIC `WebGLRenderer` blocked for the same
@@ -652,6 +676,13 @@ worth knowing — the warm-up changed the first mount and did not change the set
 | forest | **7.00** / 8.80 / 232.3 | 1.00 / 1.30 / 4.40 | 1.00 / 3.60 / 65.6 |
 | ocean, underwater | 0.70 / 15.60 / 39.7 | 0.70 / 1.80 / 3.10 | 2.00 / 4.70 / 81.4 |
 | ocean, above water | 0.00 / 0.30 / 0.50 | 0.10 / 0.50 / 1.10 | 0.10 / 0.70 / 2.10 |
+
+**Superseded for the forest on 2026-09-20, by a change outside this plan.**
+Taking the trigonometry out of the pond water's per-frame vertex loop moves that
+fixture to **0.50 ms on node/WebGL2 and 0.60 ms on node/WebGPU**, measured
+before and after in one session. The classic leg does not move — its frame is
+seven milliseconds of `EffectComposer`. The rest of the table stands. See the
+architecture knowledge doc.
 
 **THE FOREST COSTS 7.00 ms A FRAME ON THE RENDERER EVERY VISITOR HAS AND 1.00 ms
 ON THE ONE THEY DO NOT.** That is 42% of a 60 fps budget against 6%, and it is

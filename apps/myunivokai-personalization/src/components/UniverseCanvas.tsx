@@ -64,7 +64,10 @@ import {
 import { useWebGPUAdapterAvailability } from "@/features/scene-renderers/shared/useWebGPUAdapterAvailability";
 import { watchGraphicsDevice } from "@/features/scene-renderers/shared/graphicsDeviceLoss";
 import { NodeRendererRelease } from "@/features/scene-renderers/shared/NodeRendererRelease";
-import { nodeRendererForCanvas } from "@/features/scene-renderers/shared/nodeRendererOwnership";
+import {
+  nodeRendererForCanvas,
+  scheduleNodeRendererRelease
+} from "@/features/scene-renderers/shared/nodeRendererOwnership";
 import { NodePipelineWarmUpBridge } from "@/features/scene-renderers/shared/NodePipelineWarmUpBridge";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
@@ -597,21 +600,32 @@ export function UniverseCanvas({
    * warm-up — the same number to the digit as without it, against the 0.88 that
    * got it reverted. The ocean reads 0.31 and 0.02, also unchanged.
    *
-   * **AND A SECOND EFFECT SURVIVED, ON ONE FAMILY.** With the warm-up the
-   * forest's two node backends go from 4.12 to **4.98** of 255 against a
-   * tolerance of 4.532, on a worst block of 75.95 against 64.92. The
-   * forceWebGL leg is identical either way (17.55 against the classic renderer,
-   * both times), so it is the WEBGPU frame that changes — which rules the grain
-   * out a second time, because the grain would move both node legs together.
+   * **AND THE FOREST IS EXCLUDED, WHICH ON 2026-09-20 WAS A PIXEL ARGUMENT AND
+   * IS NOW A COST ONE.**
    *
-   * No explanation for it has been found, so the forest keeps the synchronous
-   * path rather than the ratchet being loosened by 0.86 to accommodate an
-   * unexplained change. That is the same rule the 2026-09-18 revert followed and
-   * it is the right one.
+   * The reason first written here was that the forest's two node backends moved
+   * from 4.12 to 4.98 of 255 with the warm-up, unexplained. Part of that was
+   * the instrument: `scene-parity` drove its sixty pinned frames without
+   * waiting for the warm-up to settle, and this file's own header says the
+   * canvas holds its frames rather than racing it — a rule the harness, which
+   * owns the frames, was never made to follow. With the wait added the number
+   * reads 4.60 rather than 4.98.
    *
-   * The cost of this exception is that the family with the WORST first mount is
-   * the one not getting the saving. Whoever explains the forest's 0.86 gets to
-   * delete this constant, and `first-mount-cost` will show what it was worth.
+   * **But the measurement that settles it is not about pixels at all.** Giving
+   * the forest a warm-up and measuring the first mount again:
+   *
+   *   forest · node · WebGL2   blocked   10524 ms  ->  22485 ms
+   *                            warm-up             ->  TIMED OUT at 10008 ms
+   *   forest · node · WebGPU   to first frame  ~900 ms  ->  7089 ms
+   *
+   * The warm-up does not finish inside its own ceiling on the heaviest family,
+   * and a warm-up that times out is not skipped work — the frames then build
+   * every pipeline again, the old way, so the tab pays for both. Twice the
+   * freeze, on the family that already had the worst one.
+   *
+   * So the exception stands and its price is now known rather than guessed. The
+   * warm-up is not the forest's answer, and looking for one somewhere else is
+   * better than loosening a ratchet for a change that costs 12 seconds.
    */
   const warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene;
   const isWaitingForNodePipelines = warmsUpNodePipelines && lastWarmedCanvasKey !== canvasRemountKey;
@@ -853,6 +867,27 @@ export function UniverseCanvas({
                     watchGraphicsDevice(renderer, () => {
                       setGraphicsDeviceLost(true);
                     });
+                    // THE ORPHAN CHECK, for a canvas React let go of while this
+                    // factory was awaiting.
+                    //
+                    // Everything above takes time — a dynamic import of a second
+                    // copy of three, `requestAdapter()`, `init()` — and nothing
+                    // stops the `<Canvas>` being unmounted inside that window.
+                    // When it is, fiber renders its `Provider` into a root whose
+                    // container is already detached and calls
+                    // `state.events.connect(divRef.current)` with a ref React has
+                    // nulled, which is the
+                    // "Cannot read properties of null (reading 'addEventListener')"
+                    // this app reports from development. That one is fiber's to
+                    // fix. THIS is ours: `NodeRendererRelease` is the only thing
+                    // that disposes a node renderer, it lives inside the tree, and
+                    // a tree that never mounted never mounts it — so the device
+                    // just built would be owned by nobody.
+                    //
+                    // The scheduled check disposes only if the canvas has actually
+                    // left the document, so the ordinary case — a canvas that is
+                    // fine — costs one timer and one `isConnected` read.
+                    scheduleNodeRendererRelease(canvasProperties.canvas as HTMLCanvasElement);
                     return renderer;
                   })
                 : {

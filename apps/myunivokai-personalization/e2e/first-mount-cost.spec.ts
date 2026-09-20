@@ -162,8 +162,10 @@ for (const fixture of FIXTURES) {
       //
       // The classic leg has no warm-up to wait for and must not wait for one:
       // the component is mounted only where a node renderer is being built.
-      // The classic leg has no warm-up, and neither does the forest — see
-      // `warmsUpNodePipelines` in UniverseCanvas for the parity reason.
+      //
+      // The forest is excluded for the same reason, one layer up: it mounts no
+      // warm-up either, and the measurement that decided that is in
+      // `warmsUpNodePipelines` in UniverseCanvas.
       if (renderer !== "webgl" && fixture.name !== "forest-world") {
         await page.waitForFunction(
           () => (window as ParityHarnessWindow).__parityHarness?.readPipelineWarmUp() !== null,

@@ -651,15 +651,32 @@ warm-up to the first real frame's delta, which is the same displacement arriving
 | ocean-surface · WebGPU against forceWebGL | 0.02 | — | 0.02 |
 | **forest · WebGPU against forceWebGL** | **4.12** | — | **4.98** |
 
-**A SECOND EFFECT SURVIVES, ON THE FOREST ONLY, AND IT IS NOT THE GRAIN.** With the warm-up the
-forest's two node backends go from 4.12 to 4.98 of 255 against a tolerance of 4.532, worst block
-75.95 against 64.92. The forceWebGL leg is byte-stable either way — 17.55 against the classic
-renderer, both times — so it is the WEBGPU frame that changes. The grain would move both node legs
-together, so whatever this is, it is something else.
+**THE FOREST IS EXCLUDED, AND ON 2026-09-20 THE REASON CHANGED FROM PIXELS TO COST.**
 
-So the forest keeps the synchronous path (`warmsUpNodePipelines` in `UniverseCanvas`) rather than
-the ratchet being loosened by 0.86 for an unexplained change. **The cost of that exception is that
-the family with the worst first mount is the one not getting the saving.**
+The reason first recorded here was a second, unexplained effect: with the warm-up the forest's two
+node backends read 4.98 of 255 against a tolerance of 4.532. **Part of that was the instrument.**
+`scene-parity` drove its sixty pinned frames without waiting for the warm-up to settle, while
+`nodePipelineWarmUp.ts`'s own header says the canvas holds its frames "rather than racing it" — a
+rule the harness, which owns the frames under `frameloop="never"`, was never made to follow. On the
+WebGPU backend, where pipeline creation is the asynchronous thing the warm-up exists to use, whether
+a given object's pipeline exists when it is first drawn then depends on timing. With the wait added
+(`readPipelineWarmUp`, the same one `first-mount-cost` already used) the forest reads 4.60 rather
+than 4.98.
+
+**But what settles it is not about pixels at all.** Giving the forest a warm-up and measuring the
+first mount again:
+
+| forest, with the warm-up | |
+| --- | --- |
+| node · WebGL2, blocked | 10524 ms -> **22485 ms**, warm-up TIMED OUT at 10008 ms |
+| node · WebGPU, to first frame | ~900 ms -> **7089 ms** |
+
+A warm-up that does not finish inside its own ceiling is not work skipped: the frames then build
+every pipeline again, the old way, and the tab pays for both. Twice the freeze, on the family that
+already had the worst one. So the forest keeps the synchronous path
+(`warmsUpNodePipelines` in `UniverseCanvas`) and its price is now known rather than guessed — the
+answer for that family is fewer pipelines, not earlier ones. See "The forest's first frame is cheap
+and its next sixty are not" below.
 
 What the other three are worth, blocked main-thread time, measured 2026-09-20:
 
@@ -911,6 +928,153 @@ resolve targets. None of it throws, so every screenshot in the visual suite
 still passed. Memoising the build per canvas ELEMENT is the fix, and the element
 is the right key because it is what the two configures share and what a real
 remount changes.
+
+### A world change built two renderers, and the second one told the transition the first was ready
+
+The create page defers the FAMILY the canvas draws (`renderedWorldFamily`)
+behind the one the form shows, so the destination is not mounted into the
+departure animation — `worldChangeStages.ts` explains at length why nothing may
+run on the main thread while a scene mounts. That deferral was half the job.
+
+Picking a family also RESETS THE WORLD STYLE, the style is part of
+`previewSeedFromInputs`, the seed is part of the `<Canvas>` key, and the preview
+payload is debounced by 300 ms. So a third of a second after the click — in the
+middle of the departure — the debounce landed with a payload the deferred family
+did not cover, the key changed, and React tore down and rebuilt **the world
+being carried off the screen**.
+
+A phase trace of one forest switch, production build, real GPU, canvases in the
+document against milliseconds after the click:
+
+```txt
+canvases=0@447  canvases=1@513     the style's debounce
+canvases=0@810  canvases=1@871     the real commit, at onDeparted
+```
+
+Both, on every family, in every build. **This is not StrictMode** — it was
+confirmed against a production build precisely because it looks like it.
+
+**The discarded mount was worse than waste.** `onSceneReady` fires once per
+canvas and the page holds ONE boolean for it, so the rebuild of the OUTGOING
+world reported the DESTINATION ready. `WorldTransition` documents that exact
+state: *"if it starts true the hold ends after its floor and the arrival unfolds
+a world that has not drawn itself."* Which is the reported symptom word for
+word — the animation plays and then the scene freezes, because the destination
+is mounting AFTER the arrival instead of under the loader that exists to cover
+it.
+
+The fix holds the canvas's payload for exactly as long as its family is already
+held (`useValueHeldWhile`, keyed on `worldFamily !== renderedWorldFamily` so
+there is no second flag to leave switched on), and clears readiness whenever the
+preview scene changes so that the next stray remount is harmless rather than the
+next bug. Measured either side, production, real GPU:
+
+| change to | click to animation finished | main thread blocked |
+| --- | --- | --- |
+| forest, cold | 8288 ms -> **6174 ms** | 1215 -> 1055 ms |
+| forest, already visited | 8212 ms -> **5074 ms** | 1053 -> 744 ms |
+| universe | 4396 -> 5057 ms | **841 -> 145 ms** |
+| ocean | 2422 -> 2453 ms | **251 -> 141 ms** |
+
+`world-change-cost.spec.ts` asserts the COUNT rather than any of those
+durations: one world change, one canvas given a renderer. The numbers move with
+the machine and the count does not.
+
+### The forest's first frame is cheap and its next sixty are not, and that is where the freeze lives
+
+Measured on the real GPU, production, `first-mount-cost.spec.ts`:
+
+| forest-world | to first frame | sixty pinned frames | main thread blocked |
+| --- | --- | --- | --- |
+| `WebGLRenderer` | 310 ms | 3551 ms | 3550 ms |
+| node · WebGL2 | 338 ms | 10262 ms | 10262 ms |
+| node · WebGPU | **473 ms** | **8171 ms** | **815 ms** |
+
+The WebGPU column is the shape worth reading twice. The scene is drawing within
+half a second and blocks the main thread for under a second all told — and the
+first sixty frames still take eight seconds of WALL CLOCK. Nothing is blocked;
+the frames are waiting on the driver creating pipelines as each object is first
+drawn. `SceneReadySignal` fires on frame one, so the reveal happens, the arrival
+animation plays, and THEN the scene crawls. On the create page the same effect
+shows as a single 1.7-second frame after the transition finishes.
+
+**The warm-up is not the answer here, and that is measured rather than argued.**
+Giving the forest `compileAsync` made it worse on both node backends:
+
+| forest, with the warm-up | |
+| --- | --- |
+| node · WebGL2, blocked | 10524 ms -> **22485 ms**, warm-up TIMED OUT at 10008 ms |
+| node · WebGPU, to first frame | ~900 ms -> **7089 ms** |
+
+A warm-up that does not finish inside its ceiling is not work skipped: the
+frames then build every pipeline again, the old way, and the tab pays twice. See
+`warmsUpNodePipelines` in `UniverseCanvas`.
+
+**Where the cache that would fix it actually lives: the `GPUDevice`.** Dawn
+caches compiled pipelines per device, this app destroys the device on every
+canvas remount, and that is why the SECOND switch to a family costs the same as
+the first. three.js supports sharing one device across renderers —
+`WebGPUBackend.init` takes `parameters.device`, and `dispose()` destroys the
+device only when it created it (`three.webgpu.js:86615`). **It is still the
+wrong trade today**: `Renderer.dispose()` frees its maps with
+`DataMap.dispose()`, which assigns a fresh `WeakMap` and destroys no GPU texture
+or buffer at all, so a shared device would trade a stall for unbounded GPU
+memory. Anyone picking this up needs explicit per-renderer resource teardown
+first, and a way to measure GPU memory to prove it.
+
+### The water surface was spending thirty-four thousand sines a frame on a phase that never changes
+
+A CPU profile across one world change put
+`applyGerstnerSurfaceDisplacement` at **739 ms of self time** — more than five
+times the next application function, and the largest single cost in the forest.
+
+A full-size surface is 22 rings of 97 vertices plus a centre, 2135 vertices, and
+the loop evaluated eight Gerstner waves over every one of them on every frame,
+for the lake and for each pond. 34,160 sines and cosines per surface per frame.
+
+Every one of them was avoidable, and the reason is in the phase:
+
+```txt
+phase = (directionX * restX + directionY * restY) * k  -  elapsed * speed * k
+        \___________________ rest phase ____________/     \__ time phase __/
+```
+
+The rest phase depends only on the vertex's UNDISPLACED position, which never
+changes for the life of the mesh. So `sin` and `cos` of it are computed once at
+build time, and the frame turns the angle-difference identity with eight sines
+and eight cosines TOTAL. Same arithmetic, not an approximation:
+`scene-parity` reads the forest at **4.12 of 255, the recorded number to the
+digit**, after the change.
+
+The tables are `Float64Array` on purpose — at single precision the stored sine
+carries ~1e-7 into a position the renderer keeps as float32, which is a couple
+of units in the last place and an argument waiting to happen.
+
+The same profile showed `radiusFactorAt` and its closure at 296 ms between them,
+asked the same question 22 times per angle — once per ring — while building the
+grid. Hoisting it out of the ring loop is bit-identical, because a `Float64Array`
+stores a double exactly.
+
+**What it was worth**, `sustained-load.spec.ts` on the forest fixture, the same
+machine in the same session with only these two changes between the runs —
+milliseconds per settled frame, p50:
+
+| forest-world | before | after |
+| --- | --- | --- |
+| `WebGLRenderer` | 7.10 ms | 7.30 ms |
+| node · WebGL2 | **1.00 ms** | **0.50 ms** |
+| node · WebGPU | **1.00 ms** | **0.60 ms** |
+
+The classic renderer does not move because its frame is 7 ms of
+`EffectComposer` and half a millisecond disappears inside that. The node legs
+halve.
+
+One thing this run exposed and did not cause: **`forest-world · node · WebGL2`
+reports `2 calls, 2 triangles` for its last frame in `sustained-load`, before
+and after.** Its 0.50 ms is therefore not readable as the cost of drawing a
+forest, and the same leg draws the scene correctly in `scene-parity`. Something
+about that fixture on that backend under that harness is not rendering the
+scene; it predates this branch and has its own question to answer.
 
 ### A component that merely uses a cached texture must not dispose it
 

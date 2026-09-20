@@ -2,14 +2,18 @@ import { describe, expect, it } from "vitest";
 import { createWaterOutline } from "./forestMath";
 import {
   applyGerstnerSurfaceDisplacement,
+  applyPrecomputedGerstnerSurfaceDisplacement,
   createSurfaceDisplacement,
+  createSurfaceWaveTimeTerms,
   maximumSurfaceWaveHeight,
+  surfaceWaveRestPhases,
   waterSurfaceLateralScale,
   waterSurfaceRestGrid,
   waterSurfaceRingCount,
   waterSurfaceRingFraction,
   waterSurfaceTriangleIndices,
-  waterSurfaceWaveScale
+  waterSurfaceWaveScale,
+  writeSurfaceWaveTimeTerms
 } from "./forestWaterMath";
 
 // US-FOREST-001 asks the surface to behave like water: "no triangle inverts".
@@ -254,5 +258,81 @@ describe("the displaced water surface", () => {
     expect(waterSurfaceRingFraction(1, ringCount) - waterSurfaceRingFraction(0, ringCount)).toBeGreaterThan(
       waterSurfaceRingFraction(ringCount - 1, ringCount) - waterSurfaceRingFraction(ringCount - 2, ringCount)
     );
+  });
+});
+
+/**
+ * THE FAST PATH IS THE SAME ARITHMETIC, AND THIS IS WHERE THAT IS CHECKED.
+ *
+ * `applyPrecomputedGerstnerSurfaceDisplacement` removed every `Math.sin` and
+ * `Math.cos` from a loop that was running 34,160 of them per surface per frame
+ * — the largest single cost in the forest, measured at 739 ms of self time
+ * across one world change. It does that with the angle-difference identity, so
+ * it is not an approximation and the tolerance below is a rounding budget
+ * rather than a similarity one.
+ *
+ * Both paths are compared over a REAL grid rather than a few hand-picked
+ * points, because the thing that would break is an indexing mistake in the
+ * per-vertex table, and one of those shows up on some vertices and not others.
+ */
+describe("the precomputed wave tables agree with the definition", () => {
+  // Double-precision rounding through the identity is around 1e-17 on values of
+  // order 0.1. A thousandth of that budget is still eleven orders of magnitude
+  // below the float32 position buffer these numbers are written into.
+  const IDENTITY_ROUNDING_TOLERANCE = 1e-12;
+
+  it("matches vertex for vertex, wave for wave, across a lake and a pond", () => {
+    for (const radius of [LAKE_RADII[0], POND_RADIUS]) {
+      const ringCount = waterSurfaceRingCount(radius);
+      const grid = waterSurfaceRestGrid(radius, createWaterOutline(`tables-${radius}`), ringCount);
+      const restPhases = surfaceWaveRestPhases(grid.restPositions);
+      const timeTerms = createSurfaceWaveTimeTerms();
+      const fromDefinition = createSurfaceDisplacement();
+      const fromTables = createSurfaceDisplacement();
+
+      for (const elapsedSeconds of [0, 0.37, 4.2, 91.6]) {
+        writeSurfaceWaveTimeTerms(timeTerms, elapsedSeconds);
+        for (let vertexIndex = 0; vertexIndex < grid.waveScales.length; vertexIndex += 1) {
+          const waveScale = grid.waveScales[vertexIndex];
+          const lateralScale = grid.lateralScales[vertexIndex];
+          applyGerstnerSurfaceDisplacement(
+            fromDefinition,
+            grid.restPositions[vertexIndex * 2],
+            grid.restPositions[vertexIndex * 2 + 1],
+            elapsedSeconds,
+            waveScale,
+            lateralScale
+          );
+          applyPrecomputedGerstnerSurfaceDisplacement(
+            fromTables,
+            restPhases,
+            timeTerms,
+            vertexIndex,
+            waveScale,
+            lateralScale
+          );
+          expect(fromTables.height).toBeCloseTo(fromDefinition.height, 12);
+          expect(fromTables.shiftX).toBeCloseTo(fromDefinition.shiftX, 12);
+          expect(fromTables.shiftY).toBeCloseTo(fromDefinition.shiftY, 12);
+          expect(fromTables.slopeX).toBeCloseTo(fromDefinition.slopeX, 12);
+          expect(fromTables.slopeY).toBeCloseTo(fromDefinition.slopeY, 12);
+        }
+      }
+    }
+  });
+
+  it("keeps one wave's table out of another's, which an indexing slip would not", () => {
+    // Two vertices whose rest positions differ must not share terms: a stride
+    // mistake reads the same block for both and the surface goes flat in
+    // patches rather than failing outright.
+    const grid = waterSurfaceRestGrid(POND_RADIUS, createWaterOutline("stride"), waterSurfaceRingCount(POND_RADIUS));
+    const restPhases = surfaceWaveRestPhases(grid.restPositions);
+    const timeTerms = createSurfaceWaveTimeTerms();
+    writeSurfaceWaveTimeTerms(timeTerms, 1.25);
+    const first = createSurfaceDisplacement();
+    const second = createSurfaceDisplacement();
+    applyPrecomputedGerstnerSurfaceDisplacement(first, restPhases, timeTerms, 1, 1, 1);
+    applyPrecomputedGerstnerSurfaceDisplacement(second, restPhases, timeTerms, 2, 1, 1);
+    expect(Math.abs(first.height - second.height)).toBeGreaterThan(IDENTITY_ROUNDING_TOLERANCE);
   });
 });
