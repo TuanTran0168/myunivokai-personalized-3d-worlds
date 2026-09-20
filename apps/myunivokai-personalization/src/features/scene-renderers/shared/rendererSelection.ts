@@ -352,7 +352,7 @@ export function forcesWebGLBackend(choice: RendererChoice): boolean {
 }
 
 /**
- * A suffix for `canvasRemountKey`, so that changing the choice remounts.
+ * A suffix for `graphicsHostKey`, so that changing the choice remounts.
  *
  * The renderer is created by the `gl` factory, which React calls once per
  * `<Canvas>`. Nothing about a renderer can change without a new canvas, so the

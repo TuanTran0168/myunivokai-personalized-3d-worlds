@@ -123,6 +123,14 @@ places: `app/page.tsx:780`, `app/worlds/[worldId]/page.tsx:408`, `components/Amb
 
 ### 3.1 What changes the canvas key
 
+> **SUPERSEDED 2026-09-21.** This section describes the architecture as it stood when the research was
+> taken, and the whole of it is now history: the `<Canvas>` is no longer keyed on the world. What was
+> `canvasRemountKey` is split into `sceneInstanceKey`, which keys the scene contents and still changes
+> for every field below, and `graphicsHostKey`, which is the renderer suffix and nothing else.
+> Measured after the split, on the create page's own flow: **one GPU device requested and none
+> destroyed** across three world changes and three form edits, against six and five before it.
+> §6.5's correction is the part to read before assuming what that bought.
+
 **VERIFIED**, `UniverseCanvas.tsx:590`:
 
 ```ts
@@ -459,6 +467,52 @@ A module-level inventory of `three.webgpu.js` finds no map keyed by a `GPUDevice
 module, bind-group layout, pipeline layout and render pipeline from scratch.** Whatever Dawn caches
 internally may still help, but three.js contributes nothing — and §4.5 measured that the browser-side
 saving does not survive a page reload, which is where it would have to live.
+
+#### Correction, 2026-09-21: keeping the RENDERER does not keep the pipelines either
+
+The sentence below this section — *"Keeping the device would not keep the pipelines. Only keeping the
+**renderer** would"* — is the premise §16 ranks a persistent host on, and it is **half true**. Keeping
+the renderer keeps the cache OBJECT. It does not keep what is in it, because every entry is
+reference-counted against the render objects that use it and released when the last one goes.
+
+**VERIFIED**, one chain, all in `three.webgpu.js`:
+
+```txt
+material.dispose() / geometry.dispose()
+  -> RenderObject.dispose()                    :30570-30583
+  -> renderObject.onDispose()                  :30784-30792, set at creation
+       pipelines.delete( renderObject )        -> usedTimes--, and at 0:
+           _releasePipeline()                  :32414-32416, :32575-32579
+               caches.delete( pipeline.cacheKey )
+           _releaseProgram()                   for each stage at 0 usedTimes
+       nodes.delete( renderObject )            -> nodeBuilderState.usedTimes--, and at 0:
+           nodeBuilderCache.delete( cacheKey ) :55564-55568
+```
+
+So the two caches that would make a return visit cheap — `Pipelines.caches` (the compiled pipeline)
+and `Nodes.nodeBuilderCache` (the TSL → WGSL build, which is JavaScript time, not driver time) — are
+both emptied by exactly the per-resource disposal §6.4 recommends and the forest was given on
+2026-09-20.
+
+This is not an argument against the disposal. Without it the resources leak, which is the failure the
+previous persistent-canvas prototype was reverted for. It is a correction to what a persistent host
+buys:
+
+| kept across a world change by a persistent host | freed anyway, by our own disposal |
+| --- | --- |
+| the `GPUAdapter` and `GPUDevice` | every render pipeline the world used |
+| the canvas context configuration | every TSL node build behind them |
+| the backend's default textures and samplers | every buffer, texture and bind group |
+| `PMREMNode`'s prefiltered environment maps (bounded: 3 HDRIs exist) | |
+| whatever Dawn caches per device or per process | |
+
+A **return** visit to a family is therefore free only to the extent that Dawn's own caches make
+`createRenderPipeline` cheap the second time the same WGSL is handed to the same device. That is a
+measurement, not a reading, and nothing in this repository has taken it.
+
+The lever that would make it free by construction is different and is not in §16: **give a family's
+materials a lifetime longer than its mount**, so the pipelines are never released in the first place.
+Bounded by the number of distinct materials a family has, not by the number of visits.
 
 #### The brief's hypothesis, answered directly
 

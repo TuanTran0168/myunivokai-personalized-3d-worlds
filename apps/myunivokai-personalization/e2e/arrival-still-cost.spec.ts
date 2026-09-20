@@ -201,9 +201,11 @@ for (const fixture of FIXTURES) {
         `/worlds/${fixture.worldId}?${familyParameter}parityRenderer=${renderer}&paritySeconds=${PINNED_SECONDS}`
       );
 
-      // Twice, for the reason `scene-parity.spec.ts` documents at length: the
-      // routed fixture arriving remounts the whole <Canvas>, so a harness seen
-      // before the wait belongs to a registration that no longer exists.
+      // Twice, for the reason `scene-parity.spec.ts` documents at length — the
+      // routed fixture arriving USED TO remount the whole <Canvas>, so a
+      // harness seen before the wait belonged to a registration that no longer
+      // existed. The host outlives the fixture now, so the second wait proves
+      // the scene arrived rather than that the harness survived it.
       await page.waitForFunction(() => (window as ParityHarnessWindow).__parityHarness !== undefined, undefined, {
         timeout: HARNESS_READY_TIMEOUT_MILLISECONDS
       });

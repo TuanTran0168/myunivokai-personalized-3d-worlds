@@ -412,11 +412,16 @@ export function ParityHarnessBridge({ request }: { request: ParityHarnessRequest
     (window as unknown as { __parityHarness?: typeof harness }).__parityHarness = harness;
 
     return () => {
-      // Only this instance's own registration, and that guard is load-bearing:
-      // `UniverseCanvas` remounts the whole <Canvas> when `canvasRemountKey`
-      // changes, which it does the moment the fixture's scene arrives. React
+      // Only this instance's own registration. The guard was written for a
+      // canvas that remounted the moment the fixture's scene arrived — React
       // tears the old tree down before the new one mounts, so an unguarded
-      // delete lets a dying bridge remove the live bridge's registration.
+      // delete let a dying bridge remove the live bridge's registration.
+      //
+      // The host no longer remounts for a scene (`sceneInstanceKey` in
+      // `UniverseCanvas`), so this bridge now outlives every fixture on the
+      // page. The guard stays: a device-loss recovery still rebuilds the host,
+      // and a cleanup that deletes somebody else's registration is wrong
+      // whether or not anything currently reaches it.
       const registered = (window as unknown as { __parityHarness?: unknown }).__parityHarness;
       if (registered === harness) {
         delete (window as unknown as { __parityHarness?: unknown }).__parityHarness;

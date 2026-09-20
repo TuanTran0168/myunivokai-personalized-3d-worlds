@@ -1,4 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
+import {
+  megabytesOf,
+  type GraphicsResidency
+} from "../src/features/scene-renderers/shared/graphicsResidency";
 
 /**
  * WHAT ONE WORLD CHANGE COSTS ON THE CREATE PAGE, AND HOW MANY RENDERERS IT
@@ -17,9 +21,10 @@ import { expect, test, type Page } from "@playwright/test";
  *
  * # The assertion, and why it is a COUNT rather than a duration
  *
- * A world change must build exactly ONE renderer. Not a budget, not a ceiling —
- * one, because the destination scene is mounted once and there is nothing else
- * for a second one to be.
+ * A world change must build NO renderer at all — see the constant, which was 1
+ * until the graphics host stopped being keyed on the world. The shape of the
+ * argument has not changed: the destination scene is mounted once, and every
+ * renderer built for it past the ones already alive is waste.
  *
  * It was two. Picking a family resets the world style in the same click,
  * `previewSeedFromInputs` includes the style, the seed is part of the
@@ -78,8 +83,46 @@ import { expect, test, type Page } from "@playwright/test";
  * (`agent-system/rules/ci-quality-gates.md`).
  */
 
-/** The one number this file asserts. See the header. */
-const CANVASES_GIVEN_A_RENDERER_PER_WORLD_CHANGE = 1;
+/**
+ * The one number this file asserts. See the header.
+ *
+ * **It was 1 until 2026-09-21 and it is now 0.** The comment above still stands
+ * word for word — a world change mounts one scene and there is nothing for a
+ * second renderer to be — but the count it produced was 1 because the
+ * `<Canvas>` was keyed on the world. It no longer is: the graphics host outlives
+ * every world drawn on it, and the only thing that rebuilds it is a renderer
+ * decision that has actually changed, which on this flow never happens.
+ *
+ * So the assertion inverts and keeps its meaning. One renderer per change used
+ * to mean "nothing wasted". Zero now means "nothing rebuilt", and a 1 appearing
+ * here would mean the host key moved for a world, which is the regression this
+ * file exists to catch.
+ */
+const RENDERERS_BUILT_PER_WORLD_CHANGE = 0;
+
+/**
+ * How much more the renderer may be holding after a SECOND visit to a family
+ * than it was holding after the first.
+ *
+ * This is the assertion that a persistent host needs and a remounting one never
+ * did: while the canvas was rebuilt per world, a leak was collected by the
+ * teardown and could not accumulate. It can now, and the first
+ * persistent-canvas prototype was reverted for exactly that — six family
+ * switches took geometries from 58 to 323, textures from 37 to 214 and programs
+ * from 26 to 361.
+ *
+ * Forest, ocean, universe, forest: the fourth change returns to a family whose
+ * every asset is already in drei's process-wide cache and whose environment
+ * prefilter the renderer still holds. A second visit that costs materially more
+ * than the first is a world that did not let go of the one before it.
+ *
+ * Not 1.0, because a revisit is legitimately not free: the ambient soundscape,
+ * the adaptive pixel ratio and the post chain's own targets all settle at their
+ * own pace, and two of the three families between them touch the same shared
+ * textures. A quarter is wide enough for that and nowhere near wide enough to
+ * hide a second copy of a forest.
+ */
+const FOREST_REVISIT_RESIDENCY_CEILING = 1.25;
 
 const SETTLE_AFTER_ARRIVAL_MILLISECONDS = 4_000;
 const FIRST_MOUNT_SETTLE_MILLISECONDS = 8_000;
@@ -155,6 +198,17 @@ async function reportBetween(page: Page, from: number, to: number): Promise<Worl
   );
 }
 
+/**
+ * What the renderer is holding right now, through the probe the harness build
+ * mounts on every visit. `null` where the probe is not there to answer.
+ */
+async function readResidency(page: Page): Promise<GraphicsResidency | null> {
+  return page.evaluate(() => {
+    const probe = (window as unknown as { __graphicsResidency?: () => unknown }).__graphicsResidency;
+    return (probe ? probe() : null) as never;
+  });
+}
+
 async function measureWorldChange(page: Page, family: string): Promise<WorldChangeReport> {
   const transitionGround = page.locator(".world-loader-ground");
   const clickedAt = await page.evaluate(() => performance.now());
@@ -196,14 +250,60 @@ test("a world change gives one canvas a renderer, not two", async ({ page }, tes
 
   // The reported sequence, and then a family already visited once: a warm
   // change and a cold one are different questions and the count answers both.
+  const residencyAfterEachChange: (GraphicsResidency | null)[] = [];
   for (const family of ["Forest", "Ocean", "Universe", "Forest"]) {
     const report = await measureWorldChange(page, family);
+    const residency = await readResidency(page);
+    residencyAfterEachChange.push(residency);
+    // Printed per change, not only for the pair the assertion reads. The
+    // sequence visits three families before it comes back, so a forest that
+    // grew is not evidence the FOREST leaked — this row is what says which of
+    // the three did not let go.
+    if (residency?.bytes) {
+      console.log(
+        `  ${family.padEnd(9)} holding ${String(megabytesOf(residency.bytes.total)).padStart(7)} MB` +
+          ` · pipelines ${String(residency.pipelines).padStart(4)}` +
+          ` · textures ${String(residency.objects?.textures).padStart(4)}` +
+          ` · geometries ${String(residency.objects?.geometries).padStart(4)}` +
+          ` · render targets ${String(residency.objects?.renderTargets).padStart(3)}` +
+          ` · programs ${String(residency.objects?.programs).padStart(4)}`
+      );
+    }
     expect(
       report.renderersBuilt,
-      `Changing to ${family} built ${report.renderersBuilt} renderers. One world change mounts one scene, so ` +
-        "every renderer past the first is a full teardown and rebuild — a new GPU device, every texture " +
-        "re-uploaded, every pipeline recompiled — for a scene nobody is going to look at. It also makes " +
-        `\`onSceneReady\` fire for the wrong canvas. Built at: ${report.builtAt.join(", ")} ms after the click`
-    ).toBe(CANVASES_GIVEN_A_RENDERER_PER_WORLD_CHANGE);
+      `Changing to ${family} built ${report.renderersBuilt} renderers. The graphics host outlives every world ` +
+        "drawn on it, so a renderer built here is a whole GPU device, every texture re-uploaded and every " +
+        "pipeline recompiled, for a scene the visitor is already looking at. It also makes `onSceneReady` " +
+        `fire for the wrong canvas. Built at: ${report.builtAt.join(", ")} ms after the click`
+    ).toBe(RENDERERS_BUILT_PER_WORLD_CHANGE);
   }
+
+  // The leak question, which only a persistent host has to answer. See the
+  // ceiling's own comment for why the fourth change is the one that answers it.
+  const afterFirstForest = residencyAfterEachChange[0];
+  const afterSecondForest = residencyAfterEachChange[3];
+  if (!afterFirstForest?.bytes || !afterSecondForest?.bytes) {
+    throw new Error(
+      "The residency probe answered null, so this run measured nothing about leaking. Either " +
+        "NEXT_PUBLIC_PARITY_HARNESS is unset in the server under test, or `readGraphicsResidency` no longer " +
+        "recognises this renderer — a three.js upgrade renaming `info.memory` would do it. A run that cannot " +
+        "read the number must fail rather than pass quietly."
+    );
+  }
+  const firstVisitBytes = afterFirstForest.bytes.total;
+  const secondVisitBytes = afterSecondForest.bytes.total;
+  console.log(
+    `  forest residency: ${megabytesOf(firstVisitBytes)} MB on the first visit, ` +
+      `${megabytesOf(secondVisitBytes)} MB on the second ` +
+      `(pipelines ${afterFirstForest.pipelines} -> ${afterSecondForest.pipelines}, ` +
+      `textures ${afterFirstForest.objects?.textures} -> ${afterSecondForest.objects?.textures}, ` +
+      `geometries ${afterFirstForest.objects?.geometries} -> ${afterSecondForest.objects?.geometries})`
+  );
+  expect(
+    secondVisitBytes,
+    `The renderer held ${megabytesOf(firstVisitBytes)} MB after the first forest and ` +
+      `${megabytesOf(secondVisitBytes)} MB after the second. The same forest, on a host that was not rebuilt ` +
+      "in between — so the difference is what the ocean and the universe left behind, or a second copy of the " +
+      "forest itself. This is the failure the first persistent-canvas prototype was reverted for."
+  ).toBeLessThanOrEqual(firstVisitBytes * FOREST_REVISIT_RESIDENCY_CEILING);
 });

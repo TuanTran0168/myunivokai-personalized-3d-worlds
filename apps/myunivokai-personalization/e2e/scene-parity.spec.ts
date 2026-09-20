@@ -666,13 +666,17 @@ async function photographParityFrame(
 
   // WAIT AGAIN, and read the backend AFTER the wait rather than before it.
   //
-  // `UniverseCanvas` remounts the entire <Canvas> when `canvasRemountKey`
-  // changes, and that key is built from the scene's seed and camera framing — so
-  // it changes the moment the routed fixture arrives, which is during the wait
-  // above. Checking the harness before the wait and using it afterwards read a
-  // registration that a remount had already replaced, and three tests failed on
-  // `Cannot read properties of undefined`. Everything the harness is asked for
-  // now happens on the far side of the remount.
+  // `UniverseCanvas` USED TO remount the entire <Canvas> on a key built from
+  // the scene's seed and camera framing — so it changed the moment the routed
+  // fixture arrived, which is during the wait above. Checking the harness
+  // before the wait and using it afterwards read a registration that a remount
+  // had already replaced, and three tests failed on `Cannot read properties of
+  // undefined`.
+  //
+  // The host now outlives the fixture, so that particular race is gone. The
+  // ordering stays anyway, because the reason above it has not changed: the
+  // scene has to have arrived before its clock is worth pinning, and asking a
+  // harness for a backend is the cheapest way to prove it is there.
   await waitForHarness(page, browserMessages, "after the scene arrived");
   const backend = await page.evaluate(() => (window as ParityHarnessWindow).__parityHarness!.backend);
 

@@ -1098,8 +1098,25 @@ is a passive cleanup, while the arriving scene builds its PMREM in the render
 loop, so the new listener is registered first and the old mount's cleanup fires
 straight through it. `SharedHdriEnvironment` resolves the texture with the same
 cache and passes it as `map`, which routes drei to the branch that disposes
-nothing. Nothing leaks by leaving it alone: the GPU copy belongs to the
-renderer, and the renderer is now disposed in full when its canvas goes.
+nothing.
+
+**What "nothing leaks by leaving it alone" rests on, and it changed on
+2026-09-21.** This paragraph used to end *"the GPU copy belongs to the renderer,
+and the renderer is now disposed in full when its canvas goes"* — which was true
+while the `<Canvas>` was rebuilt for every world, and stopped being true the
+moment it was not (`sceneInstanceKey` in `UniverseCanvas`). The prefiltered map
+now survives every world change for the life of the page.
+
+That is a bounded cache, not a leak, and the bound is countable: `PMREMNode`
+keys its cache per renderer per source texture, one renderer exists, and
+`HDRI_FILES_BY_KEY` in `forestModels.ts` names **three** `.hdr` files — the only ones in the app.
+So the ceiling is three prefilters of a 1k source, and it is a ceiling the app
+wants to be at: the prefilter is the expensive part of an environment, and a
+visitor returning to a forest they have already seen gets it back for nothing.
+
+What would make it a leak is a source texture whose identity varies per world —
+a generated environment, or an HDRI chosen by seed from an unbounded set. Adding
+one means giving it a lifetime, not leaving this rule alone.
 
 ### Camera focus (NASA-Eyes style)
 

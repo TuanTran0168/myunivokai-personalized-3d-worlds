@@ -1,7 +1,7 @@
 "use client";
 
 import { Canvas, useFrame, useThree, type RootState } from "@react-three/fiber";
-import { Suspense, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, useMemo, useRef, useState, type RefObject } from "react";
 import type { Vector3 } from "three";
 import type { PlanetSceneConfig, SceneConfig } from "@/lib/types";
 import { backgroundColorFromScene, isForestScene, isOceanScene, pointsOfInterestFromScene, CANONICAL_FALLBACK_SEED } from "@/lib/scene";
@@ -51,8 +51,9 @@ import { SceneStillBridge } from "@/features/scene-renderers/shared/SceneStillBr
 import { ComposedFrameDrawerContext } from "@/features/scene-renderers/shared/sceneStillCapture";
 import { rendererToneMappingForFamily } from "@/features/scene-renderers/shared/sceneToneMapping";
 import { loadNodeMaterialModules } from "@/features/scene-renderers/shared/nodeMaterials";
-import { parityHarnessRequest } from "@/features/scene-renderers/shared/parityHarness";
+import { harnessIsEnabled, parityHarnessRequest } from "@/features/scene-renderers/shared/parityHarness";
 import { ParityHarnessBridge } from "@/features/scene-renderers/shared/ParityHarnessBridge";
+import { GraphicsResidencyProbe } from "@/features/scene-renderers/shared/GraphicsResidencyProbe";
 import {
   buildsNodeRenderer,
   forcesWebGLBackend,
@@ -69,6 +70,7 @@ import {
   scheduleNodeRendererRelease
 } from "@/features/scene-renderers/shared/nodeRendererOwnership";
 import { NodePipelineWarmUpBridge } from "@/features/scene-renderers/shared/NodePipelineWarmUpBridge";
+import { SceneInstanceBridge } from "@/features/scene-renderers/shared/SceneInstanceBridge";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
 
@@ -114,6 +116,15 @@ const OCEAN_FALLBACK_WIND_SPEED_METRES_PER_SECOND = 13;
 const CANVAS_DEVICE_PIXEL_RATIO_RANGE: [number, number] = [1, 3];
 
 /**
+ * The invariant half of the `<Canvas>` key.
+ *
+ * A key is a string and the renderer suffix is empty for every ordinary
+ * choice, so without a prefix the ordinary key would be `""` — legal, but a
+ * value nobody reading a React DevTools tree would recognise as deliberate.
+ */
+const GRAPHICS_HOST_KEY_PREFIX = "graphics-host";
+
+/**
  * Skips a synchronous diagnostic readback on every shader program's first use.
  *
  * `WebGLRenderer.debug.checkShaderErrors` (on by default) has three.js read
@@ -125,7 +136,7 @@ const CANVAS_DEVICE_PIXEL_RATIO_RANGE: [number, number] = [1, 3];
  * instead of the scene silently rendering nothing.
  *
  * On its own this is a small, real saving, not a fix for the freeze a first
- * scene mount causes (see the note on `canvasRemountKey` for what that freeze
+ * scene mount causes (see the note on `sceneInstanceKey` for what that freeze
  * actually is and why it was left alone). Profiling with this off showed the
  * same multi-second stall move into `getProgramParameter`, three.js's other
  * call in the same first-use path, reading back active uniform/attribute
@@ -441,14 +452,47 @@ export function UniverseCanvas({
   // Only a family with a ground plane the camera can clip through (currently
   // ocean) ever writes into this; CameraRig's clamp is a no-op while it is null.
   const terrainHeightSamplerReference = useRef<TerrainHeightSampler>({ current: null });
-  // Readiness is DERIVED from the remount key instead of reset in an effect:
-  // the same render that swaps the canvas already sees isSceneReady=false,
-  // so the veil covers the swap without a single black frame leaking through.
-  const [lastReadyCanvasKey, setLastReadyCanvasKey] = useState<string | null>(null);
+  // Readiness is DERIVED from the scene instance key instead of reset in an
+  // effect: the same render that swaps the scene already sees
+  // isSceneReady=false, so the veil covers the swap without a single black
+  // frame leaking through.
+  const [lastReadySceneInstanceKey, setLastReadySceneInstanceKey] = useState<string | null>(null);
   // THE SAME TRICK FOR THE PIPELINE WARM-UP, and for the same reason readiness
-  // uses it: a canvas that remounts must hold its frames again, and deriving
-  // that from the key means the render that swaps the canvas already knows.
-  const [lastWarmedCanvasKey, setLastWarmedCanvasKey] = useState<string | null>(null);
+  // uses it: a scene that remounts must hold its frames again, and deriving
+  // that from the key means the render that swaps the scene already knows.
+  const [lastWarmedSceneInstanceKey, setLastWarmedSceneInstanceKey] = useState<string | null>(null);
+  /**
+   * The box the canvas draws in, and the element fiber listens on.
+   *
+   * It holds the `<Canvas>` and nothing else, and it OUTLIVES the canvas — both
+   * of which it has to, because it is passed as `eventSource`.
+   *
+   * # Why `eventSource` at all
+   *
+   * Without it, fiber connects its pointer handlers to its own wrapper div in
+   * `onCreated`: `state.events.connect(divRef.current)`. `onCreated` runs from
+   * the `Provider`'s mount effect, which is on the far side of an `await` of
+   * the `gl` factory — and this app's factory does a dynamic import of a second
+   * copy of three, `requestAdapter()` and `init()`. A canvas React let go of
+   * inside that window has had its ref nulled, and fiber calls
+   * `connect(null)`:
+   *
+   *   Uncaught TypeError: Cannot read properties of null (reading 'addEventListener')
+   *       at Object.connect (events-…esm.js)
+   *       at onCreated (react-three-fiber.esm.js)
+   *
+   * Reported from development on every page load, because React's StrictMode
+   * mounts, unmounts and remounts — so the first mount's factory always
+   * resolves into a canvas that is already gone. A persistent host removes the
+   * production occurrences of that window; it does not remove StrictMode's.
+   *
+   * Pointing `eventSource` at an element that is never null removes the crash
+   * outright rather than making it rarer. Fiber then sets `pointerEvents:
+   * "none"` on its own wrapper so events reach this box instead, and drei's
+   * `OrbitControls` follows it without being told — `events.connected` is the
+   * second term of its own `domElement || events.connected || gl.domElement`.
+   */
+  const canvasHostReference = useRef<HTMLDivElement | null>(null);
 
   const seed = String(scene?.seed ?? CANONICAL_FALLBACK_SEED);
   const backgroundColor = backgroundColorFromScene(scene);
@@ -522,13 +566,16 @@ export function UniverseCanvas({
       )
     : null;
 
-  // The key has to carry the position actually used, not the config's distance:
-  // a forest's framing comes from its lake, so the same rolled distance can want
-  // two different camera positions.
+  // TWO KEYS, AND UNTIL 2026-09-21 THERE WAS ONE. Everything below is the
+  // history of why there was one, kept because the reasons it was right are
+  // the reasons the split had to wait for the work that came first.
   //
-  // This key changing tears down the whole WebGL context, and that is
-  // EXPENSIVE — but as of the investigation below it is also load-bearing, so
-  // read this before trying to make it cheaper.
+  // The scene key has to carry the position actually used, not the config's
+  // distance: a forest's framing comes from its lake, so the same rolled
+  // distance can want two different camera positions.
+  //
+  // When these two were ONE key, it changing tore down the whole graphics
+  // context, and that was EXPENSIVE.
   //
   // React unmounting the old <Canvas> makes r3f call `forceContextLoss()` and
   // then `dispose(scene)`, and that dispose walks every object AND ITS PROPS,
@@ -548,47 +595,68 @@ export function UniverseCanvas({
   // The obvious fix — keep ONE <Canvas> for the page's whole life, move the
   // key down onto the scene contents, and apply the camera pose and tone curve
   // imperatively (r3f creates the camera once and passes `gl` straight to the
-  // WebGLRenderer constructor, so neither is re-read from props) — was built
-  // and measured. Its first switch is a big win: 2108 ms -> 401 ms, and
-  // `texSubImage2D` disappears from the profile entirely.
+  // renderer constructor, so neither is re-read from props) — was built and
+  // measured. Its first switch was a big win: 2108 ms -> 401 ms, and
+  // `texSubImage2D` disappeared from the profile entirely.
   //
-  // It was REVERTED because it leaks, unboundedly, and the leak is worse than
-  // the stall. Reading `renderer.info` after each change, with the context
-  // kept alive:
+  // It was REVERTED THE FIRST TIME because it leaked, unboundedly, and the leak
+  // was worse than the stall. Reading `renderer.info` after each change, with
+  // the context kept alive:
   //
   //   six family switches   geometries  58 -> 323, textures 37 -> 214, programs  26 -> 361
   //   ten form edits        geometries  58 -> 518, textures 37 -> 105, programs  26 -> 215
   //
-  // Nothing is ever released, and the block time climbs with it — the tenth
-  // form edit cost 2185 ms, worse than the remount it replaced. The cause is
-  // that r3f only frees a removed object via `disposeOnIdle`, which schedules
-  // the work at React's *IdlePriority*; a scene rendering continuously never
-  // yields an idle slot, so the queue is never drained. The synchronous
-  // `dispose(scene)` on full unmount is the only thing that actually collects
-  // this scene graph today.
+  // Nothing was ever released, and the block time climbed with it — the tenth
+  // form edit cost 2185 ms, worse than the remount it replaced. Two causes, and
+  // the second one is the one that was fixed:
   //
-  // Making the persistent canvas correct therefore means giving each renderer
-  // family explicit ownership of its own GPU resources, which cannot be done
-  // by a blanket traverse-and-dispose from here: the forest's meshes share
-  // geometry with the `useLoader` GLTF cache (three's `clone()` shares
-  // geometry and material references), so disposing what a scene traverse
-  // finds would break the cache for every later mount. That is a real,
-  // separate piece of work per family, and is not what shipped here.
+  //   - r3f frees a removed object via `disposeOnIdle`, which schedules the
+  //     work at React's *IdlePriority* (`events-…esm.js`, `disposeOnIdle` /
+  //     `removeChild`). Still true in 9.7.0.
+  //   - AND IT NEVER TOUCHES A `<primitive>` AT ALL — "Never dispose of
+  //     primitives because their state may be kept outside of React", in its
+  //     own words. Every heavy thing this app builds is built in a `useMemo`
+  //     and mounted as a primitive or passed as a `geometry=` / `material=`
+  //     prop, and fiber disposes none of those. The synchronous
+  //     `dispose(scene)` on full unmount was the only thing collecting them.
   //
-  // What DOES already help, for anyone using their normal Chrome rather than a
+  // So the precondition was giving each family explicit ownership of its own
+  // GPU resources, which cannot be done by a blanket traverse-and-dispose from
+  // here: the forest's meshes share geometry with the `useLoader` GLTF cache
+  // (three's `clone()` shares geometry and material references), so disposing
+  // what a scene traverse finds would break the cache for every later mount.
+  // That was a real, separate piece of work per family, and it is now done —
+  // the ocean through `oceanRig`'s disposables registry, the solar system
+  // through its per-site cleanups and two dispose-on-evict texture caches, and
+  // the forest on 2026-09-20.
+  //
+  // What ALSO already helps, for anyone using their normal Chrome rather than a
   // fresh profile: Chrome keeps compiled shader BINARIES in an on-disk cache
-  // keyed by source, independent of any one page's WebGLRenderer. Measured
-  // with a persistent browser profile: the second time the forest's shaders
-  // are ever compiled on a machine — even in a brand new tab, brand new
-  // context, brand new renderer — the same program readback drops from ~2.5s
-  // to ~230ms.
+  // keyed by source, independent of any one page's renderer. Measured with a
+  // persistent browser profile: the second time the forest's shaders are ever
+  // compiled on a machine — even in a brand new tab, brand new context, brand
+  // new renderer — the same program readback drops from ~2.5s to ~230ms.
   //
-  // The renderer suffix is what turns a lost GPU device into a recovery: nothing
-  // about a renderer can change without a new `<Canvas>`, because the `gl`
-  // factory is called once per canvas. Empty for every ordinary choice, so no
-  // key moves for anybody until a device is actually lost.
-  const canvasRemountKey = `${seed}-${cameraPosition[1].toFixed(2)}-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}${rendererRemountSuffix(rendererDecision)}`;
-  const isSceneReady = lastReadyCanvasKey === canvasRemountKey;
+  // # What each key carries now
+  //
+  // THE SCENE INSTANCE KEY changes for a new world, a new framing, or any form
+  // edit, and it remounts the scene contents — which is the same teardown the
+  // canvas key used to cause, minus the graphics context.
+  //
+  // THE GRAPHICS HOST KEY changes for one reason only: the renderer itself has
+  // to be a different object. Nothing about a renderer can change without a new
+  // `<Canvas>`, because the `gl` factory is called once per canvas (fiber's
+  // `configure` guards it with `if (!state.gl)`) — so the sample count, the
+  // backend and the renderer class are all fixed at construction. The suffix is
+  // empty for every ordinary choice, which means this key moves for nobody
+  // until a GPU device is actually lost, and that is what turns a device loss
+  // into a recovery.
+  //
+  // What the host no longer re-reads, and who applies it instead: see
+  // `SceneInstanceBridge`, mounted first inside the scene instance below.
+  const sceneInstanceKey = `${seed}-${cameraPosition[1].toFixed(2)}-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
+  const graphicsHostKey = `${GRAPHICS_HOST_KEY_PREFIX}${rendererRemountSuffix(rendererDecision)}`;
+  const isSceneReady = lastReadySceneInstanceKey === sceneInstanceKey;
   /**
    * WHETHER THIS FAMILY GETS THE PIPELINE WARM-UP, AND THE FOREST DOES NOT.
    *
@@ -628,7 +696,7 @@ export function UniverseCanvas({
    * better than loosening a ratchet for a change that costs 12 seconds.
    */
   const warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene;
-  const isWaitingForNodePipelines = warmsUpNodePipelines && lastWarmedCanvasKey !== canvasRemountKey;
+  const isWaitingForNodePipelines = warmsUpNodePipelines && lastWarmedSceneInstanceKey !== sceneInstanceKey;
 
   const introDurationSeconds = CAMERA_INTRO_DURATION_SECONDS_BY_ENTRY_MOTION[entryMotion];
   const titleCardName = entryMotion === "cinematic" ? scene?.sceneName?.trim() : undefined;
@@ -669,6 +737,7 @@ export function UniverseCanvas({
         }}
       >
         <div
+          ref={canvasHostReference}
           className={`h-full w-full transition-opacity ease-out ${
             revealWithoutFade ? "duration-0" : "duration-1000"
           } ${isCanvasVisible ? "opacity-100" : "opacity-0"}`}
@@ -691,7 +760,17 @@ export function UniverseCanvas({
               is seconds away, and the hold layer below is already painted. */}
           {!rendererDecision.isDecided ? null : (
           <Canvas
-            key={canvasRemountKey}
+            key={graphicsHostKey}
+            // Fiber's pointer handlers go on the box above rather than on the
+            // wrapper fiber would otherwise pick, and the reason is a crash
+            // rather than a preference: see `canvasHostReference`.
+            //
+            // The cast is React 19's typing, not a widening. `useRef<T>(null)`
+            // resolves to the `RefObject<T | null>` overload, and fiber's prop
+            // is `RefObject<HTMLElement>` — the ref IS an `HTMLElement` ref
+            // from the moment React attaches it, and fiber reads `.current`
+            // only from inside `onCreated`, which cannot run before then.
+            eventSource={canvasHostReference as RefObject<HTMLElement>}
             // "never" from the FIRST frame when the parity harness is driving,
             // and that is not the same thing as switching it off once the scene
             // has mounted.
@@ -901,6 +980,11 @@ export function UniverseCanvas({
           >
             <color attach="background" args={[backgroundColor]} />
             {parityHarness ? <ParityHarnessBridge request={parityHarness} /> : null}
+            {/* Beside the bridge above and NOT inside the scene instance: what
+                it measures is the host's residency across world changes, so it
+                has to outlive every one of them. Unreachable code in any build
+                that does not set NEXT_PUBLIC_PARITY_HARNESS. */}
+            {harnessIsEnabled() ? <GraphicsResidencyProbe /> : null}
             <ComposedFrameDrawerContext.Provider value={composedFrameDrawerReference}>
             {/* THE DOWNLOAD BUTTON AND EVERY TRANSITION DEPEND ON THIS ON THE
                 NODE PATH. Its canvas reads back empty — 0 of 256 samples
@@ -922,6 +1006,34 @@ export function UniverseCanvas({
             {buildsNodeRenderer(rendererChoice) ? <NodeRendererRelease /> : null}
             <PlanetPositionTrackerContext.Provider value={planetPositionTrackerReference.current}>
             <TerrainHeightSamplerContext.Provider value={terrainHeightSamplerReference.current}>
+            {/* THE SCENE INSTANCE, and the `<Canvas>` above it is now the only
+                thing that outlives one.
+
+                Everything inside is torn down and rebuilt for a new world, a
+                new framing or any form edit — which is the same teardown the
+                canvas key used to cause, minus the graphics context, the GPU
+                device and the two seconds of re-upload that came with them.
+                The fragment is flat with the providers above it on purpose:
+                re-indenting this whole block to wrap it would have made the
+                diff unreadable for a change whose entire content is the key.
+
+                It is a FRAGMENT rather than a component because it must not
+                introduce a scene-graph node. Fiber reconciles JSX children
+                into three objects, and a wrapper with no three counterpart is
+                exactly what a fragment is.
+
+                CameraRig is INSIDE it, not beside it. Its opening move and its
+                OrbitControls instance both belong to one world: a rig carried
+                across would keep the previous world's target, its spherical
+                offset and a spent intro. */}
+            <Fragment key={sceneInstanceKey}>
+              {/* FIRST, and the ordering is load-bearing — see the component. */}
+              <SceneInstanceBridge
+                cameraPosition={cameraPosition}
+                cameraFieldOfView={cameraFieldOfView}
+                toneMapping={rendererToneMappingForFamily({ isOceanFamilyScene })}
+                planetPositionTracker={planetPositionTrackerReference.current}
+              />
               <Suspense fallback={<CanvasLoader />}>
                 <SceneRenderer
                   scene={scene ?? {}}
@@ -986,11 +1098,11 @@ export function UniverseCanvas({
                     its siblings have mounted, and a warm-up over a suspended
                     tree would compile almost nothing and report success. */}
                 {warmsUpNodePipelines ? (
-                  <NodePipelineWarmUpBridge onSettled={() => setLastWarmedCanvasKey(canvasRemountKey)} />
+                  <NodePipelineWarmUpBridge onSettled={() => setLastWarmedSceneInstanceKey(sceneInstanceKey)} />
                 ) : null}
                 <SceneReadySignal
                   onSceneReady={(graphicsBackend) => {
-                    setLastReadyCanvasKey(canvasRemountKey);
+                    setLastReadySceneInstanceKey(sceneInstanceKey);
                     // Reported here rather than on mount, because a canvas
                     // that mounted and never reached a frame is exactly the
                     // case the failure outcome exists to count — sending
@@ -1019,6 +1131,7 @@ export function UniverseCanvas({
                 introPhase={introPhase}
                 introPoseSeed={seed}
               />
+            </Fragment>
             </TerrainHeightSamplerContext.Provider>
             </PlanetPositionTrackerContext.Provider>
             </ComposedFrameDrawerContext.Provider>

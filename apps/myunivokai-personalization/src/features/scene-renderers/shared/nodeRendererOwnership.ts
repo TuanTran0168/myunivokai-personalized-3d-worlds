@@ -35,9 +35,15 @@
  * ```
  *
  * Each of those carries a pipeline cache, a bind-group cache, every uploaded
- * texture and the swapchain. This app remounts its canvas for every world AND
- * every form edit (see the note on `canvasRemountKey` in `UniverseCanvas`), so
- * the count climbs for as long as somebody keeps typing. That is the freeze.
+ * texture and the swapchain. WHEN THIS WAS WRITTEN the app remounted its canvas
+ * for every world AND every form edit, so the count climbed for as long as
+ * somebody kept typing. That is the freeze this file was written for.
+ *
+ * It no longer remounts for either (see the note on `sceneInstanceKey` in
+ * `UniverseCanvas`), which makes the count small rather than the leak harmless:
+ * a device-loss recovery still rebuilds the host, and a renderer nobody
+ * disposes is a renderer nobody disposes whether it happens once or eleven
+ * times.
  *
  * # The second thing this file is for: ONE renderer per canvas
  *
@@ -78,7 +84,7 @@
  *
  * This is keyed on the CANVAS ELEMENT and not on the component, because that is
  * what the two configures share and what a real remount changes — a new
- * `canvasRemountKey` gives React a new `<canvas>`, so it correctly gets a new
+ * `graphicsHostKey` gives React a new `<canvas>`, so it correctly gets a new
  * renderer.
  */
 

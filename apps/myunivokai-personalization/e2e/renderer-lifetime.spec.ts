@@ -6,10 +6,16 @@ import { waitForSceneReveal } from "./sceneReveal";
  * BEFORE.
  *
  * Every other spec here photographs ONE scene. This app's characteristic motion
- * is the opposite: it tears the whole `<Canvas>` down and builds another for
- * every world AND every form edit (see the note on `canvasRemountKey` in
- * `UniverseCanvas`), so the interesting question is not what the first mount
- * draws but what the tenth one costs — and that had never been measured.
+ * is the opposite — a visitor changing world after world — so the interesting
+ * question is not what the first mount draws but what the tenth one costs, and
+ * that had never been measured.
+ *
+ * WHEN THIS WAS WRITTEN the app tore the whole `<Canvas>` down and built
+ * another for every world AND every form edit, and this file counted the
+ * devices that left behind. It no longer does (see the note on
+ * `sceneInstanceKey` in `UniverseCanvas`), which changes what a healthy number
+ * looks like here but not what the file is for: the device count is still the
+ * one reading that cannot be argued with.
  *
  * It was reported as "switching universe, forest, ocean and changing a form
  * option makes the 3D load extremely laggy and freeze", with three
@@ -52,6 +58,8 @@ const CANVAS_ARRIVAL_MILLISECONDS = 120_000;
 const LIFETIME_TIMEOUT_MILLISECONDS = 600_000;
 
 const NICKNAME_PLACEHOLDER = "e.g. Neo";
+/** See the assertion that reads it for why this is 1 and used to be "more than 3". */
+const GRAPHICS_DEVICES_PER_SESSION = 1;
 
 /**
  * Counts every `GPUDevice` this page asks for and every one it destroys, by
@@ -169,12 +177,32 @@ test("switching worlds and editing the form neither leaks a device nor upsets th
       "right now. Each of the others holds a pipeline cache, a bind-group cache and every texture it uploaded."
   ).toBeLessThanOrEqual(1);
 
-  // A run that created one device measured nothing: the whole point is the
-  // remounts, and a flow that stopped remounting would pass the assertions
-  // above by never exercising them.
+  /**
+   * ONE DEVICE FOR THE WHOLE SESSION, AND THIS ASSERTION USED TO SAY THE
+   * OPPOSITE.
+   *
+   * Until 2026-09-21 it read `expect(devices.requested).toBeGreaterThan(3)`,
+   * with the reason "this flow is supposed to remount the canvas repeatedly;
+   * creating one device means the clicks did not land, not that the app got
+   * cheaper". That was the correct guard for an app whose `<Canvas>` was keyed
+   * on the world: a run that stopped remounting would have passed the leak
+   * assertion above by never exercising it.
+   *
+   * The graphics host now outlives every world drawn on it, so this flow —
+   * three family changes, a nickname, two style pickers — is supposed to build
+   * exactly one device and destroy none of it until the page goes. The guard
+   * that the clicks landed moved to where it belongs and has been there all
+   * along: `settleAfterChange` waits for each scene to reveal itself, so a
+   * click that did not land fails this test by timing out rather than by a
+   * device count.
+   *
+   * A number above one here means a world change rebuilt the host, which is
+   * the regression `world-change-cost.spec.ts` asserts against directly.
+   */
   expect(
     devices.requested,
-    "This flow is supposed to remount the canvas repeatedly. Creating one device means the clicks did not " +
-      "land, not that the app got cheaper."
-  ).toBeGreaterThan(3);
+    `${devices.requested} GPU devices were created across one session. The canvas is built once and kept, so ` +
+      "every device past the first is a world change that tore down the host: a fresh adapter, every texture " +
+      "re-uploaded and every pipeline recompiled, for a canvas that never had to go."
+  ).toBe(GRAPHICS_DEVICES_PER_SESSION);
 });
