@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   AdditiveBlending,
@@ -160,6 +160,20 @@ function RainStreaksLayer({ streakCount, areaRadius, seed, intensity, windDirect
     const orientation = new Quaternion().setFromUnitVectors(new Vector3(0, -1, 0), velocityDirection);
     return { instancedMesh: mesh, streakOrientation: orientation };
   }, [areaRadius, fallSpeed, seed, streakCount, windCarrySpeed, windDirectionX, windDirectionZ]);
+  /**
+   * Frees what this component built, once nothing is drawing it. An
+   * `InstancedMesh` also owns its instance matrix and colour buffers, so the
+   * mesh is disposed alongside the geometry and material it was given. Same
+   * shape as `AsteroidBelt.tsx:233`.
+   */
+  useEffect(() => {
+    return () => {
+      instancedMesh.geometry.dispose();
+      (instancedMesh.material as { dispose: () => void }).dispose();
+      instancedMesh.dispose();
+    };
+  }, [instancedMesh]);
+
 
   useFrame((_, deltaTimeSeconds) => {
     const positions = positionsRef.current;

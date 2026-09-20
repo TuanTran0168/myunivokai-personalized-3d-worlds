@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   AdditiveBlending,
@@ -146,6 +146,20 @@ function DrifterLayer({
     }
     return { instancedMesh: mesh, drifterStates: states };
   }, [areaRadius, fallSpeedMinimum, fallSpeedRange, particleColors, particleCount, particleHeight, particleWidth, seed]);
+  /**
+   * Frees what this component built, once nothing is drawing it. An
+   * `InstancedMesh` also owns its instance matrix and colour buffers, so the
+   * mesh is disposed alongside the geometry and material it was given. Same
+   * shape as `AsteroidBelt.tsx:233`.
+   */
+  useEffect(() => {
+    return () => {
+      instancedMesh.geometry.dispose();
+      (instancedMesh.material as { dispose: () => void }).dispose();
+      instancedMesh.dispose();
+    };
+  }, [instancedMesh]);
+
 
   useFrame((_, deltaTimeSeconds) => {
     elapsedSecondsRef.current += deltaTimeSeconds;

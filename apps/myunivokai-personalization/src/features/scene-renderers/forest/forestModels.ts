@@ -271,6 +271,27 @@ export type InstancedModelPart = {
 
 export type InstancedModelVariant = {
   parts: InstancedModelPart[];
+  /**
+   * Frees every GPU resource THIS BUILDER CREATED, and nothing it borrowed.
+   *
+   * The distinction is the whole of it, and `UniverseCanvas.tsx:569-577`
+   * explains what happens without it: three's `clone()` shares geometry and
+   * material references, so a blanket traverse-and-dispose over what a forest
+   * scene contains would free objects that belong to drei's process-wide GLTF
+   * cache — and break every later mount of that model, in every family.
+   *
+   * What is OWNED: every part geometry (each one is a `clone()` of a source
+   * mesh's, usually merged with its siblings), the intermediate geometries that
+   * merging superseded, and any foliage material this builder minted.
+   *
+   * What is BORROWED: the source GLB's own geometries and materials, which
+   * belong to the cache. A non-foliage part carries the cache's material
+   * straight through, and disposing it here is exactly the bug above.
+   *
+   * Idempotent, because React's StrictMode runs a cleanup twice and three's
+   * `dispose()` dispatches an event each time.
+   */
+  dispose: () => void;
 };
 
 function isFoliageMaterial(material: Material): boolean {
@@ -301,8 +322,19 @@ function collectMeshesInWorldSpace(root: Object3D): Mesh[] {
  * attributes, so on any mismatch the group falls back to its unmerged parts
  * rather than dropping geometry.
  */
-function mergePartsByMaterial(parts: { geometry: BufferGeometry; material: Material }[]) {
+function mergePartsByMaterial(parts: { geometry: BufferGeometry; material: Material }[]): {
+  parts: { geometry: BufferGeometry; material: Material }[];
+  /**
+   * The geometries merging replaced, which nothing draws and nothing else
+   * holds. They used to be dropped on the floor: the trimmed clones below were
+   * created, merged, and never referenced again, so a forest leaked one copy of
+   * every multi-part canopy it built. Returned rather than disposed here so
+   * that ONE function owns the lifetime of everything this file creates.
+   */
+  superseded: BufferGeometry[];
+} {
   const groupsByMaterial = new Map<Material, BufferGeometry[]>();
+  const superseded: BufferGeometry[] = [];
   const orderedMaterials: Material[] = [];
   for (const part of parts) {
     const group = groupsByMaterial.get(part.material);
@@ -314,7 +346,7 @@ function mergePartsByMaterial(parts: { geometry: BufferGeometry; material: Mater
     }
   }
 
-  return orderedMaterials.flatMap((material) => {
+  const mergedParts = orderedMaterials.flatMap((material) => {
     const geometries = groupsByMaterial.get(material) ?? [];
     if (geometries.length === 1) {
       return [{ geometry: geometries[0], material }];
@@ -335,10 +367,17 @@ function mergePartsByMaterial(parts: { geometry: BufferGeometry; material: Mater
     });
     const merged = mergeBufferGeometries(trimmedGeometries, false);
     if (!merged) {
+      // The merge failed and the untrimmed originals are what gets drawn, so
+      // only the trimmed copies are dead.
+      superseded.push(...trimmedGeometries);
       return geometries.map((geometry) => ({ geometry, material }));
     }
+    // The merge succeeded: BOTH the trimmed copies and the originals they were
+    // made from are now dead, and only `merged` is drawn.
+    superseded.push(...trimmedGeometries, ...geometries);
     return [{ geometry: merged, material }];
   });
+  return { parts: mergedParts, superseded };
 }
 
 function buildVariantFromMeshes(
@@ -374,16 +413,40 @@ function buildVariantFromMeshes(
   }
   // Merge BEFORE wrapping materials: recolorableFoliageMaterial mints a new
   // material per part, which would defeat the grouping.
-  const parts: InstancedModelPart[] = mergePartsByMaterial(bakedGeometries).map(({ geometry, material }) => {
+  const merge = mergePartsByMaterial(bakedGeometries);
+  // Only the ones this builder MINTED. A non-foliage part carries the GLB's own
+  // material through untouched, and that one belongs to drei's cache — see the
+  // note on `InstancedModelVariant.dispose`.
+  const mintedMaterials: Material[] = [];
+  const parts: InstancedModelPart[] = merge.parts.map(({ geometry, material }) => {
     geometry.computeBoundingSphere();
     const foliage = isFoliageMaterial(material);
-    return {
-      geometry,
-      material: foliage ? recolorableFoliageMaterial(material, nodeModules) : material,
-      isFoliage: foliage
-    };
+    if (!foliage) {
+      return { geometry, material, isFoliage: false };
+    }
+    const foliageMaterial = recolorableFoliageMaterial(material, nodeModules);
+    mintedMaterials.push(foliageMaterial);
+    return { geometry, material: foliageMaterial, isFoliage: true };
   });
-  return { parts };
+  let alreadyDisposed = false;
+  return {
+    parts,
+    dispose: () => {
+      if (alreadyDisposed) {
+        return;
+      }
+      alreadyDisposed = true;
+      for (const part of parts) {
+        part.geometry.dispose();
+      }
+      for (const geometry of merge.superseded) {
+        geometry.dispose();
+      }
+      for (const material of mintedMaterials) {
+        material.dispose();
+      }
+    }
+  };
 }
 
 /**

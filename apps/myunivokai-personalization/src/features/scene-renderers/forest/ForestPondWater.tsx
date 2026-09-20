@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   BufferAttribute,
@@ -343,6 +343,21 @@ export function ForestPondWater({ radius, tintColor, shapeSeed, reflective = tru
     texture.needsUpdate = true;
     return texture;
   }, []);
+  /**
+   * The surface geometry and this water's own clone of the shared ripple
+   * image. The clone is a separate `Texture` with its own GPU upload, so it is
+   * owned here; the SHARED one behind it is a module singleton every family
+   * reads and must not be touched — see
+   * `threejs-scene-architecture.md`, "A component that merely uses a cached
+   * texture must not dispose it".
+   */
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+      normalTexture.dispose();
+    };
+  }, [geometry, normalTexture]);
+
   const elapsedSecondsRef = useRef(0);
   // One buffer for the whole surface's life. Eight sines and eight cosines are
   // written into it per frame and then read by every vertex — see
@@ -440,6 +455,13 @@ export function ForestWaterShoreline({
     bandGeometry.computeVertexNormals();
     return bandGeometry;
   }, [bandWidth, outline, radius]);
+  /** The shoreline band, built here and drawn by nothing else. */
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
 
   return (
     <mesh geometry={geometry} position={[0, height, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>

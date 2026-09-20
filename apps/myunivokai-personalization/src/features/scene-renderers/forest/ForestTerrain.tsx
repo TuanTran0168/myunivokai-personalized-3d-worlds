@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import { useGLTF, useTexture } from "@react-three/drei";
 import {
@@ -255,6 +255,18 @@ export function ForestTerrain({
     terrainHeightSampler,
     treelineRadius
   ]);
+  /**
+   * The ground plane and its material, which this component built. The normal
+   * and roughness maps it references come from `useTexture` and belong to
+   * drei's cache — disposing those would blank the floor of every later forest.
+   */
+  useEffect(() => {
+    return () => {
+      groundMesh.geometry.dispose();
+      groundMesh.material.dispose();
+    };
+  }, [groundMesh]);
+
 
   // Real mossy rocks (Quaternius MegaKit), instanced across the seeded
   // scatter. Draw order per rock: angle, radius, scale, yaw, variant pick.
@@ -262,7 +274,7 @@ export function ForestTerrain({
 
   const rockModelUrls = useMemo(() => ROCK_MODEL_DEFINITIONS.map((definition) => natureModelUrl(definition)), []);
   const loadedRockModels = useGLTF(rockModelUrls);
-  const rockInstancedMeshes = useMemo(() => {
+  const rockInstances = useMemo(() => {
     const rockVariants = loadedRockModels.flatMap((gltf, definitionIndex) =>
       gltf?.scene
         ? extractInstancedModelVariants(
@@ -273,7 +285,7 @@ export function ForestTerrain({
         : []
     );
     if (rockVariants.length === 0) {
-      return [];
+      return { instancedMeshes: [], variants: rockVariants };
     }
     const rockCount = terrain?.rockCount ?? 12;
     const nextRandomValue = randomFromSeed(placementSeed + ROCK_SCATTER_SEED_SUFFIX);
@@ -292,11 +304,18 @@ export function ForestTerrain({
         scale: rockScale
       });
     }
-    return rockVariants.flatMap((variant, variantIndex) =>
-      transformsPerVariant[variantIndex].length > 0
-        ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], { receiveShadow: true })
-        : []
-    );
+    // The VARIANTS travel with the meshes, and that is the whole point of the
+    // shape change: they own cloned and merged geometry plus any foliage
+    // material this build minted, and a memo that returned only the meshes left
+    // nobody holding them. See `InstancedModelVariant.dispose`.
+    return {
+      instancedMeshes: rockVariants.flatMap((variant, variantIndex) =>
+        transformsPerVariant[variantIndex].length > 0
+          ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], { receiveShadow: true })
+          : []
+      ),
+      variants: rockVariants
+    };
   }, [
     clearingRadius,
     loadedRockModels,
@@ -306,12 +325,35 @@ export function ForestTerrain({
     terrainHeightSampler,
     treelineRadius
   ]);
+  /**
+   * Frees what this build created, once nothing is drawing it.
+   *
+   * The variants own cloned and merged geometry and any foliage material the
+   * build minted; the `InstancedMesh`es own their instance matrix and colour
+   * buffers. The GLB's own geometry and materials are NOT freed here — they
+   * belong to drei's process-wide cache, and `UniverseCanvas.tsx:569-577` is
+   * the account of what happens when a forest frees them.
+   *
+   * The same shape the solar system already uses (`AsteroidBelt.tsx:233`), and
+   * three's `dispose()` releases the GPU copy rather than the JS object, so the
+   * extra pass StrictMode runs in development costs an upload and not a bug.
+   */
+  useEffect(() => {
+    return () => {
+      for (const instancedMesh of rockInstances.instancedMeshes) {
+        instancedMesh.dispose();
+      }
+      for (const variant of rockInstances.variants) {
+        variant.dispose();
+      }
+    };
+  }, [rockInstances]);
 
   // Real grass tufts, seasonal color per instance. Draw order per tuft:
   // angle, radius, scale, yaw, variant pick.
   const grassModelUrls = useMemo(() => GRASS_MODEL_DEFINITIONS.map((definition) => natureModelUrl(definition)), []);
   const loadedGrassModels = useGLTF(grassModelUrls);
-  const grassInstancedMeshes = useMemo(() => {
+  const grassInstances = useMemo(() => {
     const grassVariants = loadedGrassModels.flatMap((gltf, definitionIndex) =>
       gltf?.scene
         ? extractInstancedModelVariants(
@@ -322,14 +364,17 @@ export function ForestTerrain({
         : []
     );
     if (grassVariants.length === 0) {
-      return [];
+      return { buckets: [], variants: grassVariants };
     }
     const configuredCount = isMobileViewport()
       ? terrain?.grassTuftCountMobile ?? 300
       : terrain?.grassTuftCountDesktop ?? 800;
     const grassCount = groundKind === "snow" ? Math.floor(configuredCount * SNOW_GRASS_TUFT_FRACTION) : configuredCount;
     if (grassCount <= 0) {
-      return [];
+      // A snow ground can roll zero tufts, and the variants were built before
+      // that was known — so they are returned to be disposed rather than
+      // dropped on this path too.
+      return { buckets: [], variants: grassVariants };
     }
     const foliageColors = blendedFoliageColors(season);
     const grassColor =
@@ -357,15 +402,18 @@ export function ForestTerrain({
         foliageColor: grassColor
       });
     }
-    return grassVariants
-      .map((variant, variantIndex) => ({
-        instancedMeshes:
-          transformsPerVariant[variantIndex].length > 0
-            ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], { castShadow: false })
-            : [],
-        transforms: transformsPerVariant[variantIndex]
-      }))
-      .filter((bucket) => bucket.instancedMeshes.length > 0);
+    return {
+      buckets: grassVariants
+        .map((variant, variantIndex) => ({
+          instancedMeshes:
+            transformsPerVariant[variantIndex].length > 0
+              ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], { castShadow: false })
+              : [],
+          transforms: transformsPerVariant[variantIndex]
+        }))
+        .filter((bucket) => bucket.instancedMeshes.length > 0),
+      variants: grassVariants
+    };
   }, [
     groundKind,
     loadedGrassModels,
@@ -378,6 +426,19 @@ export function ForestTerrain({
     terrainHeightSampler,
     treelineRadius
   ]);
+  /** The same ownership as the rocks above, for the same reasons. */
+  useEffect(() => {
+    return () => {
+      for (const bucket of grassInstances.buckets) {
+        for (const instancedMesh of bucket.instancedMeshes) {
+          instancedMesh.dispose();
+        }
+      }
+      for (const variant of grassInstances.variants) {
+        variant.dispose();
+      }
+    };
+  }, [grassInstances]);
 
   // Wind ripple over the grass: each tuft pivots at its base with a phase
   // derived from its position, so gusts read as waves rolling across the
@@ -399,7 +460,7 @@ export function ForestTerrain({
     const combinedQuaternion = new Quaternion();
     const yAxis = new Vector3(0, 1, 0);
     const scaleVector = new Vector3();
-    for (const bucket of grassInstancedMeshes) {
+    for (const bucket of grassInstances.buckets) {
       bucket.transforms.forEach((transform, instanceIndex) => {
         // Position-based phase: the gust wave travels along the wind.
         const travelPhase = (transform.position.x * windDirectionX + transform.position.z * windDirectionZ) * 0.35;
@@ -423,10 +484,10 @@ export function ForestTerrain({
   return (
     <group>
       <mesh geometry={groundMesh.geometry} material={groundMesh.material} receiveShadow />
-      {rockInstancedMeshes.map((mesh, meshIndex) => (
+      {rockInstances.instancedMeshes.map((mesh, meshIndex) => (
         <primitive key={`rock-${meshIndex}`} object={mesh} />
       ))}
-      {grassInstancedMeshes.flatMap((bucket, bucketIndex) =>
+      {grassInstances.buckets.flatMap((bucket, bucketIndex) =>
         bucket.instancedMeshes.map((mesh, meshIndex) => (
           <primitive key={`grass-${bucketIndex}-${meshIndex}`} object={mesh} />
         ))

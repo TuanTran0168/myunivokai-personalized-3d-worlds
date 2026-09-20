@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useGLTF } from "@react-three/drei";
 import { Vector3 } from "three";
 import type { ForestSeasonConfig, ForestTerrainConfig } from "@/lib/types";
@@ -85,7 +85,7 @@ export function ForestGroundDecor({ terrain, season, terrainHeightSampler, pathL
 
   const nodeModules = useNodeMaterialModules();
 
-  const decorInstancedMeshes = useMemo(() => {
+  const decorInstances = useMemo(() => {
     const variantsPerDefinition = loadedDecorModels.map((gltf, definitionIndex) =>
       gltf?.scene
         ? extractInstancedModelVariants(
@@ -128,17 +128,24 @@ export function ForestGroundDecor({ terrain, season, terrainHeightSampler, pathL
       });
     }
 
-    return variantsPerDefinition.flatMap((variants, definitionIndex) => {
-      const transforms = transformsPerDefinition[definitionIndex];
-      if (transforms.length === 0 || variants.length === 0) {
-        return [];
-      }
-      // Spread this definition's pieces across its file variants round-robin.
-      return variants.flatMap((variant, variantIndex) => {
-        const variantTransforms = transforms.filter((_, transformIndex) => transformIndex % variants.length === variantIndex);
-        return variantTransforms.length > 0 ? buildStaticInstancedMeshes(variant, variantTransforms) : [];
-      });
-    });
+    return {
+      instancedMeshes: variantsPerDefinition.flatMap((variants, definitionIndex) => {
+        const transforms = transformsPerDefinition[definitionIndex];
+        if (transforms.length === 0 || variants.length === 0) {
+          return [];
+        }
+        // Spread this definition's pieces across its file variants round-robin.
+        return variants.flatMap((variant, variantIndex) => {
+          const variantTransforms = transforms.filter(
+            (_, transformIndex) => transformIndex % variants.length === variantIndex
+          );
+          return variantTransforms.length > 0 ? buildStaticInstancedMeshes(variant, variantTransforms) : [];
+        });
+      }),
+      // Every variant built, including the ones whose definition drew no
+      // pieces this seed — they own geometry all the same.
+      variants: variantsPerDefinition.flat()
+    };
   }, [
     clearingRadius,
     loadedDecorModels,
@@ -150,10 +157,27 @@ export function ForestGroundDecor({ terrain, season, terrainHeightSampler, pathL
     terrainHeightSampler,
     treelineRadius
   ]);
+  /**
+   * Frees the cloned and merged geometry, the foliage materials this build
+   * minted, and the instance buffers — once nothing is drawing them. The GLB's
+   * own geometry and materials belong to drei's process-wide cache and are
+   * deliberately left alone; `UniverseCanvas.tsx:569-577` is the account of
+   * what a forest that frees them does to every later mount.
+   */
+  useEffect(() => {
+    return () => {
+      for (const instancedMesh of decorInstances.instancedMeshes) {
+        instancedMesh.dispose();
+      }
+      for (const variant of decorInstances.variants) {
+        variant.dispose();
+      }
+    };
+  }, [decorInstances]);
 
   return (
     <group>
-      {decorInstancedMeshes.map((mesh, meshIndex) => (
+      {decorInstances.instancedMeshes.map((mesh, meshIndex) => (
         <primitive key={meshIndex} object={mesh} />
       ))}
     </group>
