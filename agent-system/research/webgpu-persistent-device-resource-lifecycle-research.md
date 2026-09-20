@@ -1055,13 +1055,24 @@ scene's own pipeline creation, ~70 ms each, 123 of them on the forest** (§13.3)
 phase: whether `renderer.info.memory.total` FALLS when a scene's resources are disposed, which Phase 2
 answers as a by-product.
 
-**Phase 1 — Point the pipeline warm-up at the render context the frames actually use.**
-`renderer.compileAsync(scene, camera)` compiles against the canvas target while `PassNode` draws the
-scene into its own, so every pipeline is built twice — which is why giving the forest a warm-up
-measured 10524 → 22485 ms and got reverted. Fixing the context turns ~123 synchronous pipeline
-creations into asynchronous ones inside the hold that already exists to cover them, and lets the
-forest's exclusion be lifted. *Exit: forest first mount's blocked time and its sixty-frame wall clock
-both fall, measured by `first-mount-cost`; `scene-parity` unchanged to the digit.*
+**Phase 1 — Point the pipeline warm-up at the render context the frames actually use.
+TRIED 2026-09-20, MEASURED TO DO NOTHING, REVERTED.** The hypothesis was that `compileAsync` compiles
+against the canvas target while `PassNode` draws the scene into its own, so every pipeline is built
+twice. Compiling against a `RenderTarget` built from exactly what `PassNode.setup()` reads — the
+renderer's `getOutputBufferType()` and `samples`, a depth buffer, no stencil — left every count
+identical to the digit: **24, 21 and 35 pipelines after the warm-up, before and after the change**, on
+three families and both backends.
+
+**What the same measurement found instead is structural.** `compileAsync(scene, camera)` walks the
+SCENE GRAPH, and the post chain's passes are fullscreen quads inside three's `RenderPipeline` — not
+objects in the scene. The universe allocates **14 render targets** the first time its chain draws in
+full and the forest **18**, one pass each. So the warm-up covers 24 of the universe's 57 pipelines and
+35 of the ocean's 117, and **the remaining two thirds are built synchronously on the first frames no
+matter what.** There is no asynchronous route to them either: `RenderPipeline.renderAsync()` is
+`await this.renderer.init(); this.render();` (`three.webgpu.js:87179-87187`), deprecated since r181.
+
+The finding is recorded in `nodePipelineWarmUp.ts`'s header. **The lever it removes is the one this
+document ranked first**, which leaves the pipeline count itself and the persistent renderer.
 
 **Phase 2 — Explicit world resource ownership, family by family.** The ocean already has it
 (`oceanRig.ts:292`). Give the forest and the solar system the same registry, and give the catalogue
@@ -1127,14 +1138,17 @@ animations, the capture, the readback — adds up to under two seconds.
 Judged against the product requirement the brief states — *world switching must feel smooth and
 responsive, not merely be technically correct* — the ranked answer is:
 
-1. **Create the pipelines asynchronously, inside the hold.** The warm-up already exists and aims at
-   the wrong render context, which is why it doubled the cost and was reverted. One file.
-2. **Create fewer of them.** 123 against the classic renderer's 59 for the same forest; the per-clone
-   tinted materials are the identifiable share.
+1. ~~**Create the pipelines asynchronously, inside the hold.**~~ **Tried and measured to do nothing**
+   (§15 Phase 1): `compileAsync` walks the scene graph and two thirds of the pipelines belong to the
+   post chain's own passes, which are not in it and which three 0.185.1 offers no asynchronous route
+   to.
+2. **Create fewer of them.** 123 against the classic renderer's 59 for the same forest. This is the
+   only lever that makes a FIRST visit cheaper, and it is Stage 2 / Stage 5 work.
 3. **Give the forest and the solar system the ocean's resource registry.** Correct on its own merits,
    and the precondition for 4.
 4. **Make the canvas and renderer persistent** — the only lever that makes a RETURN visit to a family
-   free, because the pipeline cache lives on the renderer (§6.5).
+   free, because the pipeline cache lives on the renderer (§6.5). For a visitor who switches worlds
+   repeatedly, which is the reported behaviour, this is the largest available win.
 5. Revisit a shared device: **do not.**
 
 ---

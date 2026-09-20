@@ -61,6 +61,49 @@ import { isNodeRenderer } from "./nodeMaterials";
  * canvas holds its frames until this resolves rather than racing it. A frame
  * drawn mid-warm-up would create its own pipelines through `render()`, with
  * `_compilationPromises` back to null, and pay the synchronous cost after all.
+ *
+ * # HOW MUCH OF THE SCENE IT ACTUALLY COVERS — measured 2026-09-20, and it is
+ * # less than half
+ *
+ * `arrival-still-cost.spec.ts` reads `_pipelines.caches.size` after the warm-up
+ * has settled and again after sixty pinned frames. Production build, RTX 4060
+ * Laptop, node renderer on WebGPU:
+ *
+ *     universe   24 pipelines after the warm-up, 57 after sixty frames
+ *     ocean      35 pipelines after the warm-up, 117 after sixty frames
+ *
+ * **So two thirds of the pipelines are built synchronously on the first frames
+ * no matter what this file does**, and the reason is structural rather than
+ * fixable from here: `compileAsync( scene, camera )` walks the SCENE GRAPH. The
+ * post chain's own passes are fullscreen quads inside three's `RenderPipeline`,
+ * not objects in the scene, and nothing reaches them. The universe allocates
+ * **14 render targets** the first time its chain draws in full and the forest
+ * **18** — one pass each, each with at least one pipeline of its own.
+ *
+ * ## The fix that was tried for this, and measured to do nothing
+ *
+ * It looked like a render-context problem. A family with a post chain never
+ * draws its scene into the canvas target — `PassNode` renders it into its own
+ * (`three.webgpu.js:40955-40980`) — while `compileAsync` compiles against
+ * `this._renderTarget || this._outputRenderTarget` (`:60091`), and the target's
+ * sample count, colour space and formats are all in the pipeline cache key
+ * (`:85825-85854`). So the warm-up looked like it was filling a cache the
+ * frames would never read.
+ *
+ * **It was not.** Compiling against a `RenderTarget` built from exactly what
+ * `PassNode.setup()` reads — `renderer.getOutputBufferType()`, the renderer's
+ * `samples`, a depth buffer, no stencil — left every count identical to the
+ * digit: 24, 21 and 35 before and after, on three families and both backends.
+ * The change was reverted rather than shipped, because it allocated a render
+ * target and carried a prop through the canvas to buy nothing.
+ *
+ * ## And there is no asynchronous route to the chain's own passes
+ *
+ * `RenderPipeline.renderAsync()` looks like one and is not:
+ * `await this.renderer.init(); this.render();` (`three.webgpu.js:87179-87187`),
+ * deprecated since r181, with `render()` synchronous. Those pipelines are built
+ * on the first frame that draws them, and three 0.185.1 offers no way to build
+ * them earlier.
  */
 
 /**
