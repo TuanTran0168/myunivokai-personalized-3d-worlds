@@ -276,6 +276,36 @@ export function NodePostEffects({
   useEffect(() => {
     let cancelled = false;
     let builtPipeline: NodeRenderPipeline | null = null;
+    /**
+     * EVERY NODE IN THIS CHAIN THAT OWNS A RENDER TARGET, BECAUSE
+     * `RenderPipeline.dispose()` FREES NONE OF THEM.
+     *
+     * Read in full, `three.webgpu.js:87104-87108`:
+     *
+     *     dispose() {
+     *       this._quadMesh.material.dispose();
+     *     }
+     *
+     * That is the fullscreen quad the chain composites through, and nothing
+     * else. The render targets are owned by the nodes: `PassNode.dispose()`
+     * frees the MRT this scene is drawn into, `GTAONode.dispose()` frees the
+     * AO target and its material, and `BloomNode.dispose()` frees ELEVEN — five
+     * horizontal mips, five vertical, and the bright-pass target — plus four
+     * materials.
+     *
+     * While the `<Canvas>` was rebuilt per world this never showed: the device
+     * was destroyed with it and took every target along. With a host that
+     * outlives the world, one forest chain is eighteen render targets at canvas
+     * resolution that nobody hands back. Measured across Forest, Ocean,
+     * Universe, Forest before this list existed: **979.9 MB resident after the
+     * first forest and 1087.7 MB after the second**, with textures 90 -> 127.
+     *
+     * Collected as they are built rather than walked out of the node graph
+     * afterwards: three exposes no traversal that distinguishes a node holding
+     * GPU memory from one that is pure arithmetic, and this component is the
+     * only thing that knows which three it constructed.
+     */
+    const nodesHoldingRenderTargets: { dispose: () => void }[] = [];
     const rendererToneMappingBeforeMount = renderer.toneMapping;
 
     const build = async () => {
@@ -318,6 +348,7 @@ export function NodePostEffects({
       // without drawing the scene twice — three.js's own GTAONode example is
       // built exactly this way.
       const scenePass = pass(scene, camera);
+      nodesHoldingRenderTargets.push(scenePass);
       scenePass.setMRT(mrt({ output, normal: normalView }));
       // MULTISAMPLING IS NOT SET HERE, AND THAT IS A DIVERGENCE RATHER THAN AN
       // OVERSIGHT. `PassNode` sizes its target from `renderer.samples`, which on
@@ -338,6 +369,7 @@ export function NodePostEffects({
           scenePass.getTextureNode("normal"),
           camera
         );
+        nodesHoldingRenderTargets.push(ambientOcclusionPass);
         ambientOcclusionPass.radius.value = FOREST_AMBIENT_OCCLUSION_RADIUS;
         ambientOcclusionPass.distanceExponent.value = FOREST_AMBIENT_OCCLUSION_DISTANCE_FALLOFF;
         ambientOcclusionPass.scale.value = AMBIENT_OCCLUSION_NODE_SCALE;
@@ -359,6 +391,7 @@ export function NodePostEffects({
 
       if (wantsBloom) {
         const bloomPass = bloomModule.bloom(chain, bloomIntensity, BLOOM_MIPMAP_RADIUS, BLOOM_LUMINANCE_THRESHOLD);
+        nodesHoldingRenderTargets.push(bloomPass);
         bloomPass.smoothWidth.value = BLOOM_LUMINANCE_SMOOTHING;
         // Additive, on raw HDR, which is what makes BLOOM_LUMINANCE_THRESHOLD
         // mean "deliberate emitter" rather than "bright pixel".
@@ -532,6 +565,13 @@ export function NodePostEffects({
     return () => {
       cancelled = true;
       builtPipeline?.dispose?.();
+      // After the pipeline, because disposing a target the composite quad is
+      // still pointing at is the one ordering that could hand the driver a
+      // destroyed texture.
+      for (const node of nodesHoldingRenderTargets) {
+        node.dispose();
+      }
+      nodesHoldingRenderTargets.length = 0;
       setPipeline(null);
       // Hand the renderer back the curve it had. `EffectComposer` does the same on
       // unmount, and the reason to copy it is that this component can be

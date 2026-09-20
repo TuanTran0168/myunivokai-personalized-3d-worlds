@@ -119,10 +119,22 @@ const RENDERERS_BUILT_PER_WORLD_CHANGE = 0;
  * Not 1.0, because a revisit is legitimately not free: the ambient soundscape,
  * the adaptive pixel ratio and the post chain's own targets all settle at their
  * own pace, and two of the three families between them touch the same shared
- * textures. A quarter is wide enough for that and nowhere near wide enough to
- * hide a second copy of a forest.
+ * textures.
+ *
+ * **The number is set from three measurements rather than chosen.** It was
+ * 1.25 for one run, which was a placeholder wide enough to let the first
+ * reading through and see what it said:
+ *
+ *   before the post chain freed its render targets   979.9 -> 1087.7 MB   1.110
+ *   after it                                         970.8 -> 1004.5 MB   1.035
+ *
+ * So the ceiling has to sit below 1.110 or it cannot fail on the bug it was
+ * written for, and far enough above 1.035 that an adaptive-resolution step or a
+ * differently-timed reading does not fail a healthy run. 1.10 is both, with
+ * roughly twice the observed growth as headroom. Move it DOWN when the
+ * remaining growth is understood, never up to make a run pass.
  */
-const FOREST_REVISIT_RESIDENCY_CEILING = 1.25;
+const FOREST_REVISIT_RESIDENCY_CEILING = 1.1;
 
 const SETTLE_AFTER_ARRIVAL_MILLISECONDS = 4_000;
 const FIRST_MOUNT_SETTLE_MILLISECONDS = 8_000;
