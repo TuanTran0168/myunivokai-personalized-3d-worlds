@@ -50,6 +50,35 @@ const SCENE_RENDER_MILLISECONDS = 8_000;
 /** The message class a WebGL implementation uses for an illegal operation. */
 const GL_ERROR_PATTERN = /GL_INVALID_(OPERATION|VALUE|ENUM|FRAMEBUFFER_OPERATION)/;
 
+/**
+ * THE SECOND SILENT CHANNEL, AND IT HAD BEEN CARRYING A SHIPPED BUG.
+ *
+ * three's node builder does not throw when a material asks for something that
+ * is not there. It prints one line and substitutes a default, which means a
+ * layer can be authored wrong, drawn wrong, and pass every gate this repository
+ * has. Two message classes say that has happened:
+ *
+ *   THREE.AttributeNode: Vertex attribute "uv" not found on geometry.
+ *   THREE.Material: parameter 'blending' has value of undefined.
+ *
+ * The first was appearing twelve times per page load. It meant four point
+ * layers — the fireflies, the forest's snow dust, the snowfall and the whole
+ * zodiac — were sampling their sprite texture at uv (0,0), which for
+ * `softCircleTexture` is a fully transparent corner. All four were invisible on
+ * the renderer every visitor now gets, and nothing else could see it: the
+ * committed fixtures set `fireflyCount`, `snowDustCount` and
+ * `snowflakeCountDesktop` to zero, so three of the four layers are not in any
+ * screenshot this suite takes.
+ *
+ * DELIBERATELY NOT `/THREE\./`. `THREE.Clock: This module has been deprecated`
+ * comes from inside three and drei, once per renderer, and nothing in this
+ * repository can act on it — a pattern that caught it would make this assertion
+ * unfixable and therefore ignorable. These two are different: both name
+ * something the app wrote.
+ */
+const NODE_MATERIAL_COMPLAINT_PATTERN =
+  /THREE\.AttributeNode: Vertex attribute|THREE\.Material: parameter '[^']+' has value of undefined/;
+
 type DriverErrorCase = {
   name: string;
   world: unknown;
@@ -72,6 +101,17 @@ const CASES: DriverErrorCase[] = [
   }
 ];
 
+function collectNodeMaterialComplaints(page: Page): string[] {
+  const complaints: string[] = [];
+  page.on("console", (message) => {
+    const text = message.text();
+    if (NODE_MATERIAL_COMPLAINT_PATTERN.test(text)) {
+      complaints.push(text);
+    }
+  });
+  return complaints;
+}
+
 function collectGlErrors(page: Page): string[] {
   const glErrors: string[] = [];
   page.on("console", (message) => {
@@ -91,6 +131,7 @@ function distinctErrors(glErrors: string[]): string[] {
 for (const driverErrorCase of CASES) {
   test(`${driverErrorCase.name} draws without upsetting the GL driver`, async ({ page }) => {
     const glErrors = collectGlErrors(page);
+    const materialComplaints = collectNodeMaterialComplaints(page);
     await page.route(driverErrorCase.route, async (route) => {
       await route.fulfill({
         status: 200,
@@ -114,6 +155,16 @@ for (const driverErrorCase of CASES) {
         distinct.map((error) => `  ${error}`).join("\n") +
         "\n\nIf this appeared against a development server, read the note at the top of this file " +
         "before believing it: the forest reports 256 of these in dev and none in a production build."
+    ).toBe(0);
+
+    const distinctComplaints = Array.from(new Set(materialComplaints));
+    expect(
+      materialComplaints.length,
+      `three's node builder complained ${materialComplaints.length} times while this scene rendered:\n` +
+        distinctComplaints.map((complaint) => `  ${complaint}`).join("\n") +
+        "\n\nNone of these throw and none of them stop a frame — three substitutes a default and carries on. " +
+        "A missing vertex attribute becomes a zero vector, which is why four point layers were invisible on the " +
+        "node renderer while every screenshot in this suite passed."
     ).toBe(0);
   });
 }

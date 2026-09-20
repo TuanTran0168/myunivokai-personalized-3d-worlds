@@ -5,7 +5,7 @@ import { useFrame } from "@react-three/fiber";
 import { AdditiveBlending, Vector3, type Group } from "three";
 import type { SceneConfig } from "@/lib/types";
 import { randomFromSeed } from "@/lib/scene";
-import { getSoftCircleTexture } from "../shared/softCircleTexture";
+import { SoftCirclePoints } from "../shared/SoftCirclePoints";
 import { ZODIAC_CONSTELLATIONS } from "./constellationCatalog";
 
 /**
@@ -36,6 +36,11 @@ const MAXIMUM_ROTATION_RADIANS_PER_SECOND = 0.05;
 // sit INSIDE the dust sphere, so without this the dust would dim them.
 const CONSTELLATION_RENDER_ORDER = 2;
 
+/**
+ * Cuts the sprite's transparent corners out of the depth-sorted blend. It was
+ * an inline 0.01 on both materials before they became one component.
+ */
+const CONSTELLATION_STAR_ALPHA_TEST = 0.01;
 const MAJOR_STAR_POINT_SIZE = 1.1;
 const MINOR_STAR_POINT_SIZE = 0.5;
 const STAR_OPACITY = 0.95;
@@ -163,7 +168,7 @@ export function ConstellationField({ seed, scene }: ConstellationFieldProps) {
     () => buildConstellationGeometry(figuresSeed, displayCount),
     [figuresSeed, displayCount]
   );
-  const softCircleTexture = useMemo(() => getSoftCircleTexture(), []);
+
   const constellationGroupReference = useRef<Group>(null);
 
   const fallbackTint = THEME_CONSTELLATION_TINTS[scene.theme ?? ""] ?? DEFAULT_CONSTELLATION_TINT;
@@ -208,42 +213,35 @@ export function ConstellationField({ seed, scene }: ConstellationFieldProps) {
       {/* frustumCulled=false everywhere: the auto bounding sphere of
           hand-built buffer geometry misjudges these sky-wide shells, so
           orbiting the camera made whole constellations pop in and out. */}
-      <points frustumCulled={false} renderOrder={CONSTELLATION_RENDER_ORDER}>
-        <bufferGeometry key={`${figuresSeed}:${displayCount}:major`}>
-          <bufferAttribute attach="attributes-position" args={[majorStarPositions, 3]} />
-        </bufferGeometry>
-        <pointsMaterial
-          map={softCircleTexture ?? undefined}
-          alphaTest={0.01}
-          color={tint.starColor}
-          size={MAJOR_STAR_POINT_SIZE}
-          transparent
-          opacity={starOpacity}
-          sizeAttenuation
-          depthWrite={false}
-          blending={AdditiveBlending}
-          toneMapped={false}
-          fog={false}
-        />
-      </points>
-      <points frustumCulled={false} renderOrder={CONSTELLATION_RENDER_ORDER}>
-        <bufferGeometry key={`${figuresSeed}:${displayCount}:minor`}>
-          <bufferAttribute attach="attributes-position" args={[minorStarPositions, 3]} />
-        </bufferGeometry>
-        <pointsMaterial
-          map={softCircleTexture ?? undefined}
-          alphaTest={0.01}
-          color={tint.starColor}
-          size={MINOR_STAR_POINT_SIZE}
-          transparent
-          opacity={starOpacity}
-          sizeAttenuation
-          depthWrite={false}
-          blending={AdditiveBlending}
-          toneMapped={false}
-          fog={false}
-        />
-      </points>
+      {/* SoftCirclePoints, not `<points><pointsMaterial map=...>`: on the node
+          renderer that draws one-pixel dots and samples the map at (0,0), where
+          the soft circle is fully transparent — so `alphaTest` discarded every
+          fragment and the whole zodiac was invisible for every visitor. See
+          shared/softCirclePointsMaterial.ts. */}
+      <SoftCirclePoints
+        positions={majorStarPositions}
+        geometryKey={`${figuresSeed}:${displayCount}:major`}
+        color={tint.starColor}
+        pointSize={MAJOR_STAR_POINT_SIZE}
+        opacity={starOpacity}
+        alphaTest={CONSTELLATION_STAR_ALPHA_TEST}
+        blending={AdditiveBlending}
+        toneMapped={false}
+        fog={false}
+        renderOrder={CONSTELLATION_RENDER_ORDER}
+      />
+      <SoftCirclePoints
+        positions={minorStarPositions}
+        geometryKey={`${figuresSeed}:${displayCount}:minor`}
+        color={tint.starColor}
+        pointSize={MINOR_STAR_POINT_SIZE}
+        opacity={starOpacity}
+        alphaTest={CONSTELLATION_STAR_ALPHA_TEST}
+        blending={AdditiveBlending}
+        toneMapped={false}
+        fog={false}
+        renderOrder={CONSTELLATION_RENDER_ORDER}
+      />
       <lineSegments frustumCulled={false} renderOrder={CONSTELLATION_RENDER_ORDER}>
         <bufferGeometry key={`${figuresSeed}:${displayCount}:lines`}>
           <bufferAttribute attach="attributes-position" args={[linePositions, 3]} />

@@ -730,6 +730,71 @@ settle is the question underneath: a fully ported scene reaches a third of a
 unit of 255 between backends, so whatever the other two families' residuals are
 made of, it is not the node path being unable to reproduce a frame.
 
+### Four point layers were invisible on the node renderer, and no fixture could see them
+
+§26 Phases 6-8 ported every point layer that had hand-written GLSL — the stars,
+the nebula clouds, the ocean motes, the ocean drifters — and each became a
+`Sprite`, because **WebGPU has no point size at all**. Four layers that used
+three's stock `PointsMaterial` were left behind: the fireflies, the forest's
+snow dust, the snowfall, and the whole zodiac.
+
+They fail twice over, and fixing only the first would have left them broken:
+
+1. **A point is one pixel.** There is no `gl_PointSize` equivalent, so
+   `PointsMaterial.size` reaches nothing.
+2. **The map is sampled at (0,0) on every fragment.** `PointsNodeMaterial`
+   resolves a map through `uv()`, and a `Points` built from positions alone has
+   no `uv`. `AttributeNode.generate` does not fail on that — it warns once and
+   returns `builder.generateConst( nodeType )`, a zero vector
+   (`three.webgpu.js:12123`). The corner of `softCircleTexture` is its radial
+   gradient's outermost stop, `rgba(255,255,255,0)`, so the sampled alpha is
+   zero everywhere. The three transparent layers multiply to nothing; the
+   constellation layer carries `alphaTest` and is discarded outright.
+
+**Nothing in this repository could have caught it, and that is the part worth
+keeping.** The committed fixtures set `fireflyCount`, `snowDustCount` and
+`snowflakeCountDesktop` to **zero**, so three of the four layers appear in no
+screenshot this suite takes; the fourth, the zodiac, is always mounted and is
+small and dim against a lit scene. The only trace was twelve
+`THREE.AttributeNode: Vertex attribute "uv" not found on geometry.` lines per
+page load, in a console nothing was reading. `gl-driver-errors.spec.ts` now
+asserts that channel is silent, which is the guard that generalises: any future
+layer that samples an attribute it does not have fails a test rather than a
+frame.
+
+Measured on the universe fixture, node renderer, before against after the port:
+**3.87% of pixels differ at a mean of 0.17 of 255** — many faint dots arriving,
+which is what a zodiac is. The forest fixture, whose particle counts are zero,
+moved 0.01%, which is the control.
+
+`SoftCirclePoints` carries both implementations, the same split
+`SizedStarPoints` and `NebulaCloudPoints` already use.
+
+### drei bakes the space environment with the wrong build's cube target
+
+`<Environment frames={1}>` builds its cube with
+`new WebGLCubeRenderTarget(resolution)` from the CLASSIC three build
+(`core/Environment.js:110`). The node renderer has its own class for that,
+`CubeRenderTarget`, and handing it the other one fails every face:
+
+```txt
+GL_INVALID_OPERATION: glFramebufferTexture2D: Invalid or unsupported texture target.
+```
+
+Six of them, one per cube face, on every universe world, on the WebGL2 backend.
+`gl-driver-errors.spec.ts` had been reporting them since `every-visitor` put
+that backend in front of visitors — a third pre-existing failure nobody had
+attributed. Removing `<SpaceEnvironment />` took the count from 6 to 0, which is
+what identified it.
+
+A failed bake does not throw and does not stop the frame. It leaves the
+environment map empty, so the solar system loses the specular response the
+component exists to provide, silently, for those visitors. `SpaceEnvironment`
+now builds the portal itself and picks the cube target class from the renderer;
+everything else — the virtual scene, the Lightformers, the `CubeCamera`, the
+single bake — is what drei was doing, and `CubeCamera` needs no branch because
+both builds re-export the same class from `three.core.js`.
+
 ### Nothing disposed the node renderer, and fiber's teardown cannot
 
 `unmountComponentAtNode` is the whole of what React Three Fiber does when a
