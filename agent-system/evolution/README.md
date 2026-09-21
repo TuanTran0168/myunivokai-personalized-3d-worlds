@@ -23,6 +23,7 @@ Each one graduates: when its conclusion is accepted it produces a document in
 | [rust-adoption-research.md](rust-adoption-research.md) | Whether to introduce Rust at all — the reasoning behind `services/telemetry-service`. |
 | [telemetry-architecture-research.md](telemetry-architecture-research.md) | How large systems actually do telemetry; extends into `plans/services/telemetry-service-plan.md`. |
 | [frontend-modernization-research.md](frontend-modernization-research.md) | The Next/React upgrade path, down to the exact change three files needed. |
+| [webgpu-production-readiness-prior-art.md](webgpu-production-readiness-prior-art.md) | What other people have already paid for, checked against the three symptoms on `fix/fe/webgpu-runtime-stability`. The dispose-while-in-use crash is upstream, accepted, and fixed in r186 — a release we are not on; the failed `compileAsync` warm-up has a maintainer's explanation from 2025 and an API already in our tree; the "second GPU crash blocks the origin" rule is published policy, not our discovery. |
 
 ## Reading order
 
