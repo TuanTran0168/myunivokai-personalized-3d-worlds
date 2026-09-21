@@ -1200,10 +1200,19 @@ responsive, not merely be technically correct* — the ranked answer is:
    only lever that makes a FIRST visit cheaper, and it is Stage 2 / Stage 5 work.
 3. **Give the forest and the solar system the ocean's resource registry.** Correct on its own merits,
    and the precondition for 4.
-4. **Make the canvas and renderer persistent** — the only lever that makes a RETURN visit to a family
-   free, because the pipeline cache lives on the renderer (§6.5). For a visitor who switches worlds
-   repeatedly, which is the reported behaviour, this is the largest available win.
+4. ~~**Make the canvas and renderer persistent** — the only lever that makes a RETURN visit to a family
+   free, because the pipeline cache lives on the renderer (§6.5).~~ **Built, and measured to buy no
+   speed at all.** Forest 11049 → 12288 ms, ocean 6503 → 5939, universe 9039 → 8076. The premise is
+   half true and the conclusion does not follow: keeping the renderer keeps the cache OBJECT, not what
+   is in it, because every entry is reference-counted against the render objects using it and item 3
+   above is what releases them. §6.5's correction has the chain; the round is recorded in
+   [../memory/execution-records/webgpu-persistent-host.md](../memory/execution-records/webgpu-persistent-host.md).
+   What it DID buy is one `GPUDevice` per session instead of six, which is a failure class rather than
+   a duration.
 5. Revisit a shared device: **do not.**
+6. **NEW, and it is what 4 was reaching for: give a family's materials a lifetime longer than its
+   mount**, so the pipelines and the TSL builds behind them are never released. Bounded by how many
+   distinct materials a family has rather than by how many times it is visited. Not attempted.
 
 ---
 
