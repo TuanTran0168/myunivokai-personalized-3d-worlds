@@ -1,7 +1,7 @@
 "use client";
 
 import { Canvas, useFrame, useThree, type RootState } from "@react-three/fiber";
-import { Fragment, Suspense, useMemo, useRef, useState, type RefObject } from "react";
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { Vector3 } from "three";
 import type { PlanetSceneConfig, SceneConfig } from "@/lib/types";
 import { backgroundColorFromScene, isForestScene, isOceanScene, pointsOfInterestFromScene, CANONICAL_FALLBACK_SEED } from "@/lib/scene";
@@ -64,6 +64,11 @@ import {
 } from "@/features/scene-renderers/shared/rendererSelection";
 import { useWebGPUAdapterAvailability } from "@/features/scene-renderers/shared/useWebGPUAdapterAvailability";
 import { watchGraphicsDevice } from "@/features/scene-renderers/shared/graphicsDeviceLoss";
+import {
+  MAXIMUM_GRAPHICS_HOST_REBUILDS,
+  graphicsHostRebuildSuffix,
+  isGraphicsApiFailureMessage
+} from "@/features/scene-renderers/shared/graphicsRenderFailure";
 import { NodeRendererRelease } from "@/features/scene-renderers/shared/NodeRendererRelease";
 import {
   nodeRendererForCanvas,
@@ -357,6 +362,62 @@ export function UniverseCanvas({
    * buffer, texture and pipeline on a fresh device.
    */
   const [graphicsDeviceLost, setGraphicsDeviceLost] = useState(false);
+
+  /**
+   * How many times this page has rebuilt its graphics host after a frame the
+   * graphics API refused. See `graphicsRenderFailure.ts` for the reported
+   * crash, for what is and is not known about its cause, and for why the budget
+   * is two rather than unlimited.
+   */
+  const [graphicsHostRebuildCount, setGraphicsHostRebuildCount] = useState(0);
+  // Mirrored in a ref because the listener below is registered once and would
+  // otherwise read the count from the render it was created in.
+  const graphicsHostRebuildCountReference = useRef(0);
+  // True between asking for a rebuild and getting one. A refused frame does not
+  // arrive alone — the loop draws many objects and the next one fails the same
+  // way — so without this a single bad frame would spend the whole rebuild
+  // budget in one go and land the visitor on the fallback for a fault one
+  // rebuild would have cleared.
+  const graphicsHostRebuildPendingReference = useRef(false);
+
+  /**
+   * TURNS A FRAME THE GRAPHICS API REFUSED INTO A REBUILD, THE WAY A LOST
+   * DEVICE ALREADY IS.
+   *
+   * `graphicsRenderFailure.ts` has the reported crash, what is known about it
+   * and what is not, and why this is a floor rather than a cure. The short
+   * version: an exception thrown inside the animation frame stops the loop, and
+   * since the graphics host stopped being keyed on the world there is no longer
+   * anything that would ever rebuild it — so the canvas keeps showing the last
+   * frame it managed and the page is done.
+   *
+   * On `window` rather than on an error boundary, and that is not a shortcut:
+   * the throw happens inside a `requestAnimationFrame` callback owned by
+   * fiber's render loop, which is outside React's call stack entirely. No
+   * boundary can see it. `WebGLFailureBoundary` reaches its own event the same
+   * way, for the same reason.
+   */
+  useEffect(() => {
+    function handleUncaughtError(event: ErrorEvent) {
+      if (graphicsHostRebuildPendingReference.current || !isGraphicsApiFailureMessage(event.message)) {
+        return;
+      }
+      if (graphicsHostRebuildCountReference.current >= MAXIMUM_GRAPHICS_HOST_REBUILDS) {
+        // Out of rebuilds. The WebGL2 path is the same answer device loss
+        // takes, and for the stronger reason here: whatever this is, rebuilding
+        // the same renderer has now failed to clear it twice.
+        setGraphicsDeviceLost(true);
+        return;
+      }
+      graphicsHostRebuildPendingReference.current = true;
+      graphicsHostRebuildCountReference.current += 1;
+      setGraphicsHostRebuildCount(graphicsHostRebuildCountReference.current);
+    }
+
+    window.addEventListener("error", handleUncaughtError, { capture: true });
+    return () => window.removeEventListener("error", handleUncaughtError, { capture: true });
+  }, []);
+
 
   /**
    * WHICH ROLLOUT THIS BUILD SHIPS, read once.
@@ -654,9 +715,26 @@ export function UniverseCanvas({
   //
   // What the host no longer re-reads, and who applies it instead: see
   // `SceneInstanceBridge`, mounted first inside the scene instance below.
-  const sceneInstanceKey = `${seed}-${cameraPosition[1].toFixed(2)}-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
-  const graphicsHostKey = `${GRAPHICS_HOST_KEY_PREFIX}${rendererRemountSuffix(rendererDecision)}`;
+  const graphicsHostKey =
+    `${GRAPHICS_HOST_KEY_PREFIX}${rendererRemountSuffix(rendererDecision)}` +
+    graphicsHostRebuildSuffix(graphicsHostRebuildCount);
+  // THE HOST KEY IS PART OF THE SCENE KEY, and leaving it out was a stale-
+  // readiness bug waiting to happen. A rebuilt host remounts everything inside
+  // it, including `SceneReadySignal` — so if this key did not move, readiness
+  // would still be reporting the frame the DEAD host drew and the veil would
+  // never come back up over the rebuild.
+  const sceneInstanceKey =
+    `${graphicsHostKey}-${seed}-${cameraPosition[1].toFixed(2)}` +
+    `-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
   const isSceneReady = lastReadySceneInstanceKey === sceneInstanceKey;
+  // Armed again once the rebuild has been COMMITTED rather than once it has
+  // drawn. React unmounts the failing canvas in the same commit that changes
+  // the key, so its loop is already stopped by the time this runs, and a second
+  // failure after this point belongs to the NEW host — which is exactly the
+  // case the second rebuild in the budget is there for.
+  useEffect(() => {
+    graphicsHostRebuildPendingReference.current = false;
+  }, [graphicsHostKey]);
   /**
    * WHETHER THIS FAMILY GETS THE PIPELINE WARM-UP, AND THE FOREST DOES NOT.
    *
