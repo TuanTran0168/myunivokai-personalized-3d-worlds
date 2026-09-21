@@ -1075,6 +1075,230 @@ The first is Phase 1 and touches one file. The third is Phase 3 and is the only 
 *return* visit free. **Together they are the answer to the product question**, and none of them is the
 architecture this research was asked to evaluate.
 
+### 13.6 The split this document kept deferring, measured against the build the owner actually runs
+
+Everything above this subsection was measured against a **production** build, on purpose and for a
+good reason — `world-change-cost.spec.ts` says it in its own header: *"React's StrictMode
+double-mounts in development, which makes the count two for a reason that is not this one."* Every
+project in `playwright.config.ts` photographs a production build.
+
+**So nothing in this repository had ever measured the build the owner reports against.** Every report
+of "switching worlds is extremely laggy" and "it freezes" arrived from `next dev`, and every
+instrument answering it was pointed somewhere else.
+
+**METHOD.** The development server on port 41300, driven the way the create page is driven — Forest,
+Ocean, Universe, Forest. Headless full Chromium (`channel: "chromium"`), RTX 4060 Laptop,
+`--disable-dawn-features=use_dxc`, which is the flag `playwright.config.ts` already pins. Two
+instruments at once: the CDP sampling profiler at a 200 µs interval, bucketed into 500 ms windows;
+and an independent `requestAnimationFrame` chain installed before the document, counting the frames
+the browser actually delivers. The second one is what turns "the main thread was idle" into a
+finding instead of a guess.
+
+#### The forest's world change is not bound by anything this repository has been optimising
+
+**A forest REVISIT downloads nothing and costs the same as a cold one.**
+
+```txt
+family     loader shown -> hidden    requests   bytes
+Forest           265 ->  9534 ms          84    8.3 MB     (cold)
+Ocean            107 ->  2109 ms           1    0.0 MB
+Universe          76 ->  3584 ms           0    0.0 MB
+Forest           102 ->  8017 ms           0    0.0 MB     (warm)
+```
+
+The cold forest pulls 8.3 MB across 23 GLBs, two 1K JPEGs and one HDR — and **the slowest single
+request is 105 ms.** The warm forest pulls nothing at all and still takes 8017 ms, which is
+`WORLD_CHANGE_MAXIMUM_HOLD_MILLISECONDS` to the millisecond. **The forest never reports itself ready
+inside the cap; the ocean and the universe always do.** That is the whole of why the forest is the
+family that "plays the animation and then freezes": the transition gives up waiting and reveals a
+world that has not drawn itself.
+
+#### Where the seconds go, and the five of them nobody is spending
+
+One warm forest revisit, profiled. `busy` and `idle` are milliseconds of main thread per 500 ms
+window; `frames` is `requestAnimationFrame` callbacks actually delivered in that window.
+
+```txt
+window       busy   idle  frames   dominant self time
+     0 ms      79    268      78   React render
+   500 ms     187    327      35   forestMath.ts (scatter, height sampling)
+  1000 ms     503     25       1   build @ three.webgpu.js  135 ms
+  1500 ms     396    108       1   build @ three.webgpu.js  145 ms
+  2000 ms      43    478       0   --
+  2500 ms       0    523       0   --
+  3000 ms       9    501       3   --
+  3500 ms      10    491       3   --
+  4000 ms       0    458       1   --
+  4500 ms       5    504       1   --
+  5000 ms       1    509       0   --
+  5500 ms       0    513       1   --
+  6000 ms      21    452      36   frames resume
+  6500 ms     186    322      83   the scene, running
+```
+
+**Read the `frames` column.** Between 1000 ms and 6000 ms the browser delivers **ten frames in five
+seconds**, and for most of that the main thread is executing nothing at all. A page whose main thread
+is idle and which is not being asked to draw is not a page doing slow work — **it is a page that has
+stopped**. That is the freeze, measured, and it is the same five seconds the owner has been
+reporting.
+
+The two seconds before it are ours: ~0.3 s of React and forest scatter, then **~0.85 s inside
+`Node.build` (`three.webgpu.js:2845`), which is TSL walking the node graphs and generating WGSL.**
+That part is main-thread-blocking and it is JavaScript.
+
+**So the split this document listed as unmeasured is roughly one second of JavaScript against four to
+five seconds of driver.** Neither is small, and they need different fixes.
+
+#### The same measurement across the three families, which makes it a dose and not an anecdote
+
+```txt
+family     programs   Node.build (JS)   window with no frames   loader visible
+Ocean            48             42 ms            ~0.25 s            2.2 s
+Universe         90            100 ms            ~0.5  s            3.5 s
+Forest          119            845 ms            ~5    s            9.3 s
+```
+
+The program counts come from §16 item 2, measured the same week. **The stall is not linear in the
+program count** — the forest carries 1.3× the universe's programs and stalls ten times as long — and
+the JS column says why: the forest's node graphs cost 8× the universe's merely to *generate*, so they
+are correspondingly larger to compile. **Program count and program size are two levers, not one**,
+and only the first has ever been counted here.
+
+#### The WebGL2 fallback is not a graceful degradation. It is a sixteen-second freeze
+
+Removing `--disable-dawn-features=use_dxc` reproduces the failure `playwright.config.ts` documents —
+this machine enumerates the RTX 4060 and then fails `requestDevice()` — and the app falls back to
+`WebGPURenderer`'s WebGL2 backend. The same warm forest change, on the same machine, same run shape:
+
+```txt
+window       busy   idle   dominant self time
+  1000 ms     524      0   getProgramParameter @ native  378 ms
+  1500 ms     508      0   getProgramParameter @ native  467 ms
+  ...          ~500     0   (twenty-nine consecutive windows)
+ 15500 ms     318    212   getProgramParameter @ native  200 ms
+ 16000 ms      86    432   frames resume
+```
+
+**Fourteen and a half seconds of unbroken main-thread blocking**, in `getProgramParameter` — the
+synchronous `LINK_STATUS` query that waits on the driver's GLSL compile. The loader stayed up for
+16552 ms. `getProgramParameter`, `getUniformBlockIndex` and `texSubImage2D` do not exist on a WebGPU
+backend, so the identification needs no inference.
+
+The WebGPU path stalls the page for five seconds while the GPU process works. **The WebGL2 path
+blocks the main thread for fifteen**, which is a different and worse failure: no input, no scroll, no
+paint. Every visitor whose `requestDevice()` fails gets that one, and nothing in this repository
+measures how many of them there are (§11.4, still open).
+
+#### What this changes
+
+1. **Network and asset loading are not on the critical path.** A warm forest that downloads zero
+   bytes costs the same as a cold one. Any work aimed at asset size or caching is aimed away from
+   the problem.
+2. **The transition's 8-second cap is doing the visible damage.** It is what turns "slow" into
+   "broken": the reveal happens whether or not the world can draw. Raising it would trade a freeze
+   for a longer wait; making the forest ready in time is the only version of this that is not a
+   choice between two bad frames.
+3. **Item 1 of §16 was struck through too early.** It was struck because `compileAsync` "does
+   nothing" — but the forest, the family with the worst mount, **has never been given it**
+   (`UniverseCanvas.tsx:776`, `warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene`).
+   What was measured was the other three families, where it is worth 22–44% of blocked main-thread
+   time. See §13.7.
+4. **Program size joins program count.** §16 item 2 is still the largest identified block, and it is
+   still invisible to a visitor. It is no longer the only one.
+
+### 13.7 The forest is excluded from the one fix measured to work, over 0.86 of 255
+
+`UniverseCanvas.tsx:776` reads
+
+```ts
+const warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene;
+```
+
+and the commit that wrote it states the cost plainly rather than burying it: *"the family with the
+worst first mount is the one not getting the saving. Whoever explains the forest's 0.86 deletes one
+constant."*
+
+What the forest is being kept out of is worth, on the other three families:
+
+| fixture | renderer | without | with | change |
+| --- | --- | --- | --- | --- |
+| universe | node · WebGL2 | 2731 ms | 1661 ms | **−39%** |
+| universe | node · WebGPU | 982 ms | 657 ms | **−33%** |
+| ocean, underwater | node · WebGL2 | 4866 ms | 2740 ms | **−44%** |
+| ocean, underwater | node · WebGPU | 850 ms | 665 ms | −22% |
+
+It is kept out because with the warm-up the forest's two node backends move **4.12 → 4.98** of 255
+against a 4.532 tolerance, its `forceWebGL` leg is byte-stable either way, and no explanation was
+found. Refusing to loosen a ratchet for an unexplained change was the right call and stays the right
+call. **This subsection proposes the explanation it was waiting for. It is a candidate mechanism read
+out of source, not a measurement, and it is written here so the next person tests it rather than
+re-derives it.**
+
+#### The candidate: restoring `frameId` is what re-breaks the frame the clock restore fixed
+
+`compileWithoutAdvancingTheNodeClock` (`nodePipelineWarmUp.ts:269-291`) saves four fields and puts
+all four back:
+
+```ts
+nodeFrame.frameId = frameIdBefore;
+nodeFrame.renderId = renderIdBefore;
+nodeFrame.time = timeBefore;
+nodeFrame.deltaTime = deltaTimeBefore;
+nodeFrame.lastTime = now();
+```
+
+Restoring `time` and `deltaTime` is the fix that made the universe go 0.88 → 0.24. **Restoring
+`frameId` is not part of that fix, and `frameId` is the key of the guard that decides whether a node
+updates at all** (`NodeFrame.js:152-168`, and the same shape at `:209` for `updateBefore`):
+
+```js
+const nodeUpdateMap = this._getMaps( this.updateMap, reference );
+if ( nodeUpdateMap.frameId !== this.frameId ) {
+  if ( node.update( this ) !== false ) nodeUpdateMap.frameId = this.frameId;
+}
+```
+
+So the sequence is:
+
+1. Before the warm-up, `nodeFrame.frameId === N`.
+2. `compileAsync` calls `nodeFrame.update()` — `frameId` becomes `N+1` — and then, for every render
+   object it walks, `_nodes.updateForRender()` → `updateNode()` for each of the material's
+   `updateNodes`. **Each one records `nodeUpdateMap.frameId = N+1`.**
+3. The warm-up finishes and the helper restores `frameId = N`.
+4. The first real frame calls `nodeFrame.update()`. `frameId` becomes `N+1` **again** — the same
+   value those nodes were already marked with.
+5. `nodeUpdateMap.frameId !== this.frameId` is therefore **false**, and every node that the warm-up
+   touched is **skipped for the whole of the first real frame**.
+
+Those nodes hold the values the warm-up computed, under the warm-up's `time` — which step 3 has since
+rewound. **The first drawn frame is shaded with one frame's worth of stale per-frame state.** That is
+the same class of displacement the clock restore was written to remove; the restore moved it from
+"every grain sample re-rolled" to "one frame late", which is small, uniform, and confined to whatever
+the family animates per frame.
+
+Why it would land on the forest hardest is the rest of §13.6: the forest is the family with the most
+per-frame node work — 845 ms of `Node.build` against the universe's 100 ms — so it has the most nodes
+in `updateNodes` to skip. `AnalyticLightNode` alone declares `NodeUpdateType.FRAME`
+(`AnalyticLightNode.js:97`), and every lit material carries one per light.
+
+And it explains the part that was called unexplainable: **the `forceWebGL` leg is byte-stable because
+it runs the same skipped frame either way** — the displacement is one frame of node state, not a
+backend difference, so a leg compared against itself cannot see it.
+
+#### What would settle it, and what it would change
+
+One run, no product change: after a forest warm-up, log every node whose `update()` is skipped on the
+first real frame, and its `updateMap` frameId. A non-empty list confirms it.
+
+If it is confirmed, the fix is one line rather than a tolerance: **stop restoring `frameId` and
+`renderId`.** They exist to gate work, not to measure time; the film-grain regression the helper was
+written for is `time` and `deltaTime`, and those keep being restored. Letting the frame counter move
+forward means the first real frame sees a counter it has never seen, updates everything, and is shaded
+with its own state.
+
+If it is refuted, the constant stays and this subsection is the record of one more mechanism that is
+not it.
+
 ---
 
 ## 14. Risks
@@ -1192,10 +1416,27 @@ animations, the capture, the readback — adds up to under two seconds.
 Judged against the product requirement the brief states — *world switching must feel smooth and
 responsive, not merely be technically correct* — the ranked answer is:
 
-1. ~~**Create the pipelines asynchronously, inside the hold.**~~ **Tried and measured to do nothing**
-   (§15 Phase 1): `compileAsync` walks the scene graph and two thirds of the pipelines belong to the
-   post chain's own passes, which are not in it and which three 0.185.1 offers no asynchronous route
-   to.
+1. **Create the pipelines asynchronously, inside the hold. STRUCK THROUGH ONCE, AND PUT BACK
+   2026-09-21 — for the forest only, which is the one family that never got it.** The original
+   strike-through stands for the other three and is written out below it.
+
+   `compileAsync` walks the scene graph, so the post chain's own passes are not in it. That much is
+   still true. Two things have changed since:
+
+   - **It was measured to be worth 22–44% of blocked main-thread time on the universe and the ocean**
+     once `compileWithoutAdvancingTheNodeClock` stopped it re-rolling the film grain. It is shipped
+     and it works.
+   - **The forest is excluded from it** (`UniverseCanvas.tsx:776`), over an unexplained 0.86 of 255
+     in the parity ratchet — and the forest is the family with the five-second freeze (§13.6). §13.7
+     proposes the mechanism and the one run that would settle it.
+
+   The claim that three 0.185.1 *"offers no asynchronous route"* to the post chain's passes was
+   wrong and is corrected here: **`PassNode.compileAsync( renderer )` exists**
+   (`node_modules/three/src/nodes/display/PassNode.js:749`, verified in this tree). It is not a free
+   win — `NodePipelineWarmUpBridge.tsx` records that this repo shipped that route once and took it
+   back out, because it runs before `PassNode.setup()` has given the pass target its half-float type
+   and **the forest rendered nothing at all on the WebGL2 backend** while the renderer reported
+   success. The route exists; the ordering is the open problem.
 2. **Create fewer of them.** 123 against the classic renderer's 59 for the same forest. This is the
    only lever that makes a FIRST visit cheaper, and it is Stage 2 / Stage 5 work.
 
