@@ -1118,6 +1118,73 @@ What would make it a leak is a source texture whose identity varies per world �
 a generated environment, or an HDRI chosen by seed from an unbounded set. Adding
 one means giving it a lifetime, not leaving this rule alone.
 
+### Disposing a geometry whose object is still in the scene is unrecoverable
+
+On the node renderer, and this is not a style rule — it is what
+`Renderer._renderObjectDirect` does (`three.webgpu.js:62871-62912`):
+
+```js
+const needsRefresh = this._nodes.needsRefresh( renderObject );
+
+if ( needsRefresh ) {
+  this._nodes.updateBefore( renderObject );
+  this._geometries.updateForRender( renderObject );   // the ONLY re-upload path
+  this._nodes.updateForRender( renderObject );
+  this._bindings.updateForRender( renderObject );
+}
+
+this._pipelines.updateForRender( renderObject );
+
+if ( this._pipelines.isReady( renderObject ) ) {
+  this.backend.draw( renderObject, this.info );        // NOT gated
+}
+```
+
+**The re-upload is gated on `needsRefresh`; the draw is not.** `needsRefresh` is
+a `NodeMaterialObserver` asking whether this object's material, geometry or
+transform values have changed since the last frame, so for a settled object on a
+settled scene it is **false on most frames**.
+
+So `geometry.dispose()` on an object that is still in the scene destroys its GPU
+buffers (`Attributes.delete` → `backend.destroyAttribute` → `buffer.destroy()`)
+and nothing ever puts them back. The next draw reads
+`this.get( index ).buffer` out of a DataMap entry that no longer exists and
+hands `undefined` to the driver:
+
+```txt
+Uncaught TypeError: Failed to execute 'setIndexBuffer' on 'GPURenderPassEncoder':
+parameter 1 is not of type 'GPUBuffer'.
+    at WebGPUBackend._draw
+    at WebGPURenderer._renderScene
+    at update   ← fiber's own render loop
+```
+
+An exception there stops the animation frame, so the canvas keeps presenting the
+last frame it managed and the page looks rendered while answering nothing.
+
+**Why this was invisible until 2026-09-21.** The `<Canvas>` was rebuilt for every
+world, the `GPUDevice` destroyed with it and every buffer re-uploaded from
+scratch — so a geometry disposed while still mounted healed itself at the next
+click. A graphics host that outlives the world does not heal
+(`sceneInstanceKey` in `UniverseCanvas`), and `graphicsRenderFailure.ts` now
+rebuilds the host when a frame is refused, which is a floor rather than a cure.
+
+**What it means for cleanup code.** A React effect cleanup is NOT by itself
+evidence that the object has left the scene:
+
+- On a real unmount it is. Fiber removes the object during the mutation phase,
+  which runs before passive cleanups, so `object.parent` is already `null`.
+- **Under StrictMode in development it is not.** React double-invokes effects —
+  cleanup, then mount again — WITHOUT unmounting the host tree, so every
+  `<primitive>` is still in the scene and still being drawn while the cleanup
+  disposes what it owns.
+- Nor is it when an effect's dependencies changed but the component stayed
+  mounted.
+
+So a cleanup that frees GPU memory has to establish that its objects are gone,
+not assume it. `nodeRendererOwnership.ts` already takes this shape one level up —
+it releases a renderer only once `canvas.isConnected` is false.
+
 ### Camera focus (NASA-Eyes style)
 
 Clicking a planet makes `CameraRig` lerp the `OrbitControls` target toward that

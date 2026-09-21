@@ -187,7 +187,12 @@ describe("what a pipeline count is made of", () => {
       pipelines: 2,
       distinctPrograms: 1,
       distinctRenderTargetStates: 2,
-      distinctObjectStates: 1
+      distinctObjectStates: 1,
+      // One program, drawn into two passes: one apiece.
+      programsPerRenderTargetState: [
+        { renderTargetState: "4,srgb,bgra8unorm,depth24plus", programs: 1 },
+        { renderTargetState: "1,srgb,rgba16float,depth24plus", programs: 1 }
+      ]
     });
   });
 
@@ -201,6 +206,9 @@ describe("what a pipeline count is made of", () => {
 
     expect(breakdown?.distinctPrograms).toBe(2);
     expect(breakdown?.distinctRenderTargetStates).toBe(1);
+    expect(breakdown?.programsPerRenderTargetState).toEqual([
+      { renderTargetState: "4,srgb,bgra8unorm,depth24plus", programs: 2 }
+    ]);
   });
 
   it("counts one material on two attribute layouts as two object states", () => {
@@ -217,7 +225,11 @@ describe("what a pipeline count is made of", () => {
       pipelines: 2,
       distinctPrograms: 1,
       distinctRenderTargetStates: 1,
-      distinctObjectStates: 2
+      distinctObjectStates: 2,
+      // Two pipelines but ONE program, and they share the single pass — so the
+      // pass costs one program, not two. This is the case that would read as
+      // "the pass is expensive" if the grouping counted pipelines.
+      programsPerRenderTargetState: [{ renderTargetState: "4,srgb,bgra8unorm,depth24plus", programs: 1 }]
     });
   });
 

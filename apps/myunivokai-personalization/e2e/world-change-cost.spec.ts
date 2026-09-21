@@ -235,6 +235,21 @@ async function readPipelineBreakdown(page: Page) {
     distinctPrograms: number;
     distinctRenderTargetStates: number;
     distinctObjectStates: number;
+    programsPerRenderTargetState: { renderTargetState: string; programs: number }[];
+  } | null>;
+}
+
+/** How many drawable objects the scene holds, split by kind. See the call site. */
+async function readSceneObjectCounts(page: Page) {
+  return page.evaluate(() => {
+    const probe = (window as unknown as { __sceneObjectCounts?: () => unknown }).__sceneObjectCounts;
+    return (probe ? probe() : null) as never;
+  }) as Promise<{
+    instancedMeshes: number;
+    plainMeshes: number;
+    skinnedMeshes: number;
+    pointsAndLines: number;
+    drawable: number;
   } | null>;
 }
 
@@ -304,6 +319,26 @@ test("a world change gives one canvas a renderer, not two", async ({ page }, tes
         `  ${" ".repeat(9)} of which ${String(breakdown.distinctPrograms).padStart(4)} shader programs` +
           ` × ${String(breakdown.distinctRenderTargetStates).padStart(2)} render-target states` +
           ` × ${String(breakdown.distinctObjectStates).padStart(4)} object states`
+      );
+      console.log(
+        `  ${" ".repeat(9)} programs per pass (largest first): ` +
+          breakdown.programsPerRenderTargetState
+            .map((pass) => `${pass.programs}×[${pass.renderTargetState}]`)
+            .join("  ")
+      );
+    }
+    // Printed beside the program count because it is what the program count is
+    // MADE of: `RenderObject.getCacheKey` puts every InstancedMesh's own uuid
+    // into the node builder cache key, so each one costs a program of its own
+    // however much it shares. See `graphicsResidency.ts`.
+    const objectCounts = await readSceneObjectCounts(page);
+    if (objectCounts) {
+      console.log(
+        `  ${" ".repeat(9)} drawing ${String(objectCounts.drawable).padStart(4)} objects:` +
+          ` ${String(objectCounts.instancedMeshes).padStart(4)} instanced` +
+          ` · ${String(objectCounts.plainMeshes).padStart(4)} plain` +
+          ` · ${String(objectCounts.skinnedMeshes).padStart(3)} skinned` +
+          ` · ${String(objectCounts.pointsAndLines).padStart(3)} points/lines`
       );
     }
     expect(

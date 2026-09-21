@@ -5,8 +5,10 @@ import { useThree } from "@react-three/fiber";
 import {
   readGraphicsResidency,
   readPipelineCacheBreakdown,
+  readSceneObjectCounts,
   type GraphicsResidency,
-  type PipelineCacheBreakdown
+  type PipelineCacheBreakdown,
+  type SceneObjectCounts
 } from "./graphicsResidency";
 
 /**
@@ -46,26 +48,33 @@ export const GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME = "__graphicsResidency";
 /** The second reading: what the pipeline count is MADE of. See `graphicsResidency.ts`. */
 export const PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME = "__pipelineCacheBreakdown";
 
+/** The third: how many drawable objects the scene holds, which is what the second is made of. */
+export const SCENE_OBJECT_COUNTS_PROBE_GLOBAL_NAME = "__sceneObjectCounts";
+
 type WindowWithResidencyProbe = Window & {
   [GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME]?: () => GraphicsResidency;
   [PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME]?: () => PipelineCacheBreakdown | null;
+  [SCENE_OBJECT_COUNTS_PROBE_GLOBAL_NAME]?: () => SceneObjectCounts | null;
 };
 
 export function GraphicsResidencyProbe() {
   const renderer = useThree((state) => state.gl);
+  const scene = useThree((state) => state.scene);
 
   useEffect(() => {
     const probedWindow = window as WindowWithResidencyProbe;
     probedWindow[GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME] = () => readGraphicsResidency(renderer);
     probedWindow[PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME] = () => readPipelineCacheBreakdown(renderer);
+    probedWindow[SCENE_OBJECT_COUNTS_PROBE_GLOBAL_NAME] = () => readSceneObjectCounts(scene);
     return () => {
       // Removed rather than left pointing at a disposed renderer: a probe that
       // answers from a dead device reports zeros, and zeros read as "nothing
       // leaked" — the one wrong answer this instrument must never give.
       delete probedWindow[GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME];
       delete probedWindow[PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME];
+      delete probedWindow[SCENE_OBJECT_COUNTS_PROBE_GLOBAL_NAME];
     };
-  }, [renderer]);
+  }, [renderer, scene]);
 
   return null;
 }

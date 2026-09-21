@@ -1209,10 +1209,31 @@ responsive, not merely be technically correct* — the ranked answer is:
    ```
 
    **The count is the program count.** The other two axes do not multiply — almost every program
-   appears in exactly one combination — so the post chain's targets and the geometry layouts are not
-   what makes a forest expensive. A forest needs ~120 distinct shader programs, and at §13.2's ~70 ms
-   each that is its whole eight-second arrival. This is therefore a materials problem and has a
-   materials answer, which is what makes item 6 below worth attempting rather than hopeful.
+   appears in exactly one combination — so the geometry layouts are not what makes a forest expensive.
+
+   **Grouping those programs by PASS says where they come from, and it is not material variety.**
+   Each entry below is one render-target state, written as
+   `samples,colourSpace,colourFormat,depthStencilFormat`:
+
+   ```txt
+   Forest     36×[4,,rgba16float,depth24plus]   35×[4,srgb-linear,rgba16float,depth24plus]   32×[1,,rgba8unorm,depth24plus]   7   4   2   1 1 1 1
+   Ocean      20×[4,,rgba16float,depth24plus]   21×[4,srgb-linear,rgba16float,depth24plus]    4   3   2   1
+   Universe   38×[4,,rgba16float,depth24plus]   19×[4,srgb-linear,rgba16float,depth24plus]   21×[1,srgb-linear,rgba8unorm,depth24plus]   7 4 3 1
+   ```
+
+   A forest holds ~35 DISTINCT MATERIALS and compiles them about three times over. The classic
+   renderer's 59 programs for the same scene is ~35 × 2, which is the same scene minus one pass.
+
+   **And the top two entries are the same pass twice.** Identical sample count, identical colour
+   format, identical depth-stencil format — differing only in the colour space of the first colour
+   attachment, which is all `getCurrentColorSpace` reads (`:74583-74593`). It costs **35 of the
+   forest's 119 programs, 21 of the ocean's 48 and 19 of the universe's 90** — 29%, 44% and 21% — and
+   it happens on the ocean too, which mounts no post chain at all.
+
+   That is the largest reducible block, and reducing it changes nothing a visitor can see. What is
+   still unidentified is WHICH two targets they are; naming them needs one run that prints
+   `renderContext.textures[0]` per context. Everything after that — fewer materials, fewer
+   InstancedMeshes — is design work that shows on screen and needs the owner's eye first.
 3. **Give the forest and the solar system the ocean's resource registry.** Correct on its own merits,
    and the precondition for 4.
 4. ~~**Make the canvas and renderer persistent** — the only lever that makes a RETURN visit to a family

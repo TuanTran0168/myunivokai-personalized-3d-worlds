@@ -248,6 +248,35 @@ export type PipelineCacheBreakdown = {
    * carries different attributes.
    */
   distinctObjectStates: number;
+  /**
+   * How many distinct shader programs each render-target state needs, largest
+   * first — which is to say **how many programs each PASS costs**.
+   *
+   * The totals above say a forest needs ~119 programs for 92 drawable objects,
+   * and that is as far as they go: more programs than objects means some
+   * objects are compiled for several passes AND that the post chain's own
+   * fullscreen quads — which live inside `RenderPipeline` and are not in the
+   * scene graph at all — are in the count too. Grouping by target state is what
+   * separates them, because a pass is exactly a target state: its sample count,
+   * colour space, colour format and depth-stencil format.
+   *
+   * A single dominant entry means one pass is the cost and the rest is noise.
+   * An even spread means the count is the scene's and no pass can be blamed.
+   */
+  programsPerRenderTargetState: RenderTargetStateCost[];
+};
+
+/**
+ * One pass, named by the four fields that identify it, and what it costs.
+ *
+ * The name is `sampleCount,colourSpace,colourFormat,depthStencilFormat` exactly
+ * as `WebGPUBackend.getRenderCacheKey` writes it — a multisampled
+ * `bgra8unorm` canvas and a single-sampled `rgba16float` post-chain target are
+ * different passes and read as such.
+ */
+export type RenderTargetStateCost = {
+  renderTargetState: string;
+  programs: number;
 };
 
 export function readPipelineCacheBreakdown(renderer: unknown): PipelineCacheBreakdown | null {
@@ -262,17 +291,21 @@ export function readPipelineCacheBreakdown(renderer: unknown): PipelineCacheBrea
   const programs = new Set<string>();
   const renderTargetStates = new Set<string>();
   const objectStates = new Set<string>();
+  const programsByRenderTargetState = new Map<string, Set<string>>();
   let pipelines = 0;
 
   for (const cacheKey of candidate!._pipelines!.caches!.keys!()) {
     pipelines += 1;
     const fields = String(cacheKey).split(",");
-    programs.add(
-      `${fields[PIPELINE_KEY_VERTEX_STAGE_INDEX]},${fields[PIPELINE_KEY_FRAGMENT_STAGE_INDEX]}`
-    );
-    renderTargetStates.add(
-      fields.slice(PIPELINE_KEY_SAMPLE_COUNT_INDEX, PIPELINE_KEY_DEPTH_STENCIL_FORMAT_INDEX + 1).join(",")
-    );
+    const programKey = `${fields[PIPELINE_KEY_VERTEX_STAGE_INDEX]},${fields[PIPELINE_KEY_FRAGMENT_STAGE_INDEX]}`;
+    const renderTargetStateKey = fields
+      .slice(PIPELINE_KEY_SAMPLE_COUNT_INDEX, PIPELINE_KEY_DEPTH_STENCIL_FORMAT_INDEX + 1)
+      .join(",");
+    programs.add(programKey);
+    renderTargetStates.add(renderTargetStateKey);
+    const programsForState = programsByRenderTargetState.get(renderTargetStateKey) ?? new Set<string>();
+    programsForState.add(programKey);
+    programsByRenderTargetState.set(renderTargetStateKey, programsForState);
     // Everything after the two stage ids that is NOT the render-target group.
     objectStates.add(
       fields.slice(2, PIPELINE_KEY_SAMPLE_COUNT_INDEX).join(",") +
@@ -285,6 +318,83 @@ export function readPipelineCacheBreakdown(renderer: unknown): PipelineCacheBrea
     pipelines,
     distinctPrograms: programs.size,
     distinctRenderTargetStates: renderTargetStates.size,
-    distinctObjectStates: objectStates.size
+    distinctObjectStates: objectStates.size,
+    programsPerRenderTargetState: Array.from(programsByRenderTargetState.entries())
+      .map(([renderTargetState, programsForState]) => ({
+        renderTargetState,
+        programs: programsForState.size
+      }))
+      .sort((left, right) => right.programs - left.programs)
   };
+}
+
+
+/**
+ * HOW MANY DRAWABLE OBJECTS A SCENE ACTUALLY HOLDS, SPLIT BY KIND.
+ *
+ * This exists to be read NEXT TO `readPipelineCacheBreakdown`, because together
+ * they answer a question neither can alone: a forest holds ~120 distinct shader
+ * programs, and the reason is not that it has 120 materials.
+ *
+ * `RenderObject.getCacheKey()` (`three.webgpu.js:30440-30450`) ends with
+ *
+ * ```js
+ * if ( object.isInstancedMesh || object.count > 1 ) {
+ *   // TODO: https://github.com/mrdoob/three.js/pull/29066#issuecomment-2269400850
+ *   cacheKey += object.uuid + ',';
+ * }
+ * ```
+ *
+ * and that key is what `Nodes.nodeBuilderCache` is keyed on. **So every
+ * `InstancedMesh` gets a shader program of its own, unconditionally, even when
+ * it shares its geometry AND its material with another one.** three's own TODO
+ * marks it as over-conservative.
+ *
+ * The same function reduces most numeric material properties to on/off —
+ * `valueKey = value !== 0 ? '1' : '0'`, with `side` the one exception because it
+ * changes code generation. **A cloned material that differs only in its colour
+ * or emissive intensity therefore shares a program already**, which is worth
+ * knowing before anyone spends a week collapsing tints.
+ */
+export type SceneObjectCounts = {
+  instancedMeshes: number;
+  plainMeshes: number;
+  skinnedMeshes: number;
+  pointsAndLines: number;
+  /** Objects carrying a material at all — the population that can need a program. */
+  drawable: number;
+};
+
+type TraversableObject = {
+  traverse?: (visit: (object: Record<string, unknown>) => void) => void;
+};
+
+export function readSceneObjectCounts(scene: unknown): SceneObjectCounts | null {
+  const candidate = scene as TraversableObject | null | undefined;
+  if (typeof candidate?.traverse !== "function") {
+    return null;
+  }
+  const counts: SceneObjectCounts = {
+    instancedMeshes: 0,
+    plainMeshes: 0,
+    skinnedMeshes: 0,
+    pointsAndLines: 0,
+    drawable: 0
+  };
+  candidate.traverse((object) => {
+    if (!object.material) {
+      return;
+    }
+    counts.drawable += 1;
+    if (object.isInstancedMesh) {
+      counts.instancedMeshes += 1;
+    } else if (object.isSkinnedMesh) {
+      counts.skinnedMeshes += 1;
+    } else if (object.isPoints || object.isLine || object.isLineSegments) {
+      counts.pointsAndLines += 1;
+    } else if (object.isMesh) {
+      counts.plainMeshes += 1;
+    }
+  });
+  return counts;
 }
