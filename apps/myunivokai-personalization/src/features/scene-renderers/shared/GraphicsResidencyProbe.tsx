@@ -2,7 +2,12 @@
 
 import { useEffect } from "react";
 import { useThree } from "@react-three/fiber";
-import { readGraphicsResidency, type GraphicsResidency } from "./graphicsResidency";
+import {
+  readGraphicsResidency,
+  readPipelineCacheBreakdown,
+  type GraphicsResidency,
+  type PipelineCacheBreakdown
+} from "./graphicsResidency";
 
 /**
  * WHAT THE RENDERER IS HOLDING, READABLE FROM A TEST, ON AN ORDINARY VISIT.
@@ -38,8 +43,12 @@ import { readGraphicsResidency, type GraphicsResidency } from "./graphicsResiden
 /** The one global this writes. Exported so the spec and the probe agree on it. */
 export const GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME = "__graphicsResidency";
 
+/** The second reading: what the pipeline count is MADE of. See `graphicsResidency.ts`. */
+export const PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME = "__pipelineCacheBreakdown";
+
 type WindowWithResidencyProbe = Window & {
   [GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME]?: () => GraphicsResidency;
+  [PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME]?: () => PipelineCacheBreakdown | null;
 };
 
 export function GraphicsResidencyProbe() {
@@ -48,11 +57,13 @@ export function GraphicsResidencyProbe() {
   useEffect(() => {
     const probedWindow = window as WindowWithResidencyProbe;
     probedWindow[GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME] = () => readGraphicsResidency(renderer);
+    probedWindow[PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME] = () => readPipelineCacheBreakdown(renderer);
     return () => {
       // Removed rather than left pointing at a disposed renderer: a probe that
       // answers from a dead device reports zeros, and zeros read as "nothing
       // leaked" — the one wrong answer this instrument must never give.
       delete probedWindow[GRAPHICS_RESIDENCY_PROBE_GLOBAL_NAME];
+      delete probedWindow[PIPELINE_BREAKDOWN_PROBE_GLOBAL_NAME];
     };
   }, [renderer]);
 

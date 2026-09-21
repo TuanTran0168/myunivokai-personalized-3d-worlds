@@ -1198,6 +1198,21 @@ responsive, not merely be technically correct* — the ranked answer is:
    to.
 2. **Create fewer of them.** 123 against the classic renderer's 59 for the same forest. This is the
    only lever that makes a FIRST visit cheaper, and it is Stage 2 / Stage 5 work.
+
+   **MEASURED 2026-09-21, and it is one axis rather than three.** `readPipelineCacheBreakdown` splits
+   the cache key (`:32563`) into the shader program, the render-target state and the per-object state:
+
+   ```txt
+   Forest     127 pipelines  =  120 shader programs × 10 render-target states × 26 object states
+   Ocean       53            =   49                 ×  6                      × 12
+   Universe   104            =   95                 ×  7                      × 23
+   ```
+
+   **The count is the program count.** The other two axes do not multiply — almost every program
+   appears in exactly one combination — so the post chain's targets and the geometry layouts are not
+   what makes a forest expensive. A forest needs ~120 distinct shader programs, and at §13.2's ~70 ms
+   each that is its whole eight-second arrival. This is therefore a materials problem and has a
+   materials answer, which is what makes item 6 below worth attempting rather than hopeful.
 3. **Give the forest and the solar system the ocean's resource registry.** Correct on its own merits,
    and the precondition for 4.
 4. ~~**Make the canvas and renderer persistent** — the only lever that makes a RETURN visit to a family

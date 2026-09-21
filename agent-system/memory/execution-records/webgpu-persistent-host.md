@@ -221,7 +221,11 @@ lets go of most of its own.
 ## What is still open
 
 - The corruption behind the refused frame. Four attempts, no reproduction.
-- The residual 40 pipelines and 33.7 MB per round trip.
+- The residual 40 pipelines and 33.7 MB per round trip — **now with a lead.** The breakdown added on
+  2026-09-21 shows the second forest holding **161 shader programs against the first forest's 120**,
+  for the same world. Ocean holds 49 and universe 95, so roughly 41 of the universe's programs are
+  still resident when the forest comes back. The solar system is the family whose resource ownership
+  was audited least.
 - Whether Dawn's own caches make `createRenderPipeline` cheaper the second time
   the same WGSL reaches the same device. §6.5 says this is the only thing that
   could have made a return visit free by itself, and nothing here measures it.

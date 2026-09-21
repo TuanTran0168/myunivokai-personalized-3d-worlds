@@ -3,6 +3,7 @@ import {
   graphicsResidencyChange,
   megabytesOf,
   readGraphicsResidency,
+  readPipelineCacheBreakdown,
   RESIDENT_MEMORY_FIELDS,
   RESIDENT_OBJECT_FIELDS
 } from "./graphicsResidency";
@@ -121,5 +122,109 @@ describe("megabytes", () => {
 
   it("keeps the sign of a release", () => {
     expect(megabytesOf(-2 * 1024 * 1024)).toBe(-2);
+  });
+});
+
+
+/**
+ * WHAT A PIPELINE COUNT IS MADE OF, pinned against a key built the way
+ * `three.webgpu.js:32563` builds one.
+ *
+ * The fixture is the real shape rather than a stand-in: two stage ids, then the
+ * twenty-nine fields `WebGPUBackend.getRenderCacheKey` joins — twenty-two of
+ * material state, four of render-target state, then topology, the geometry's
+ * attribute layout (which contains its own commas, and is the reason nothing
+ * here may count backwards) and the clipping context.
+ */
+
+const MATERIAL_STATE_FIELD_COUNT = 22;
+
+function pipelineCacheKey({
+  vertexStageId,
+  fragmentStageId,
+  sampleCount,
+  colourFormat,
+  geometryAttributes
+}: {
+  vertexStageId: number;
+  fragmentStageId: number;
+  sampleCount: number;
+  colourFormat: string;
+  geometryAttributes: string[];
+}): string {
+  const materialState = Array.from({ length: MATERIAL_STATE_FIELD_COUNT }, () => "0");
+  const renderTargetState = [String(sampleCount), "srgb", colourFormat, "depth24plus"];
+  // Exactly how `RenderObject.getGeometryCacheKey` builds it: `name + ','` per
+  // attribute, trailing comma and all.
+  const geometryCacheKey = geometryAttributes.map((name) => `${name},`).join("");
+  return [
+    String(vertexStageId),
+    String(fragmentStageId),
+    ...materialState,
+    ...renderTargetState,
+    "triangle-list",
+    geometryCacheKey + "|clipping-0"
+  ].join(",");
+}
+
+function rendererWithPipelineKeys(keys: string[]) {
+  return { _pipelines: { caches: new Map(keys.map((key) => [key, {}])) } };
+}
+
+describe("what a pipeline count is made of", () => {
+  it("separates shader programs from the render-target state they are drawn under", () => {
+    // The shape that matters: ONE material drawn into TWO targets is two
+    // pipelines and one program. No amount of material sharing closes that,
+    // which is the whole reason this breakdown exists.
+    const keys = [
+      pipelineCacheKey({ vertexStageId: 1, fragmentStageId: 2, sampleCount: 4, colourFormat: "bgra8unorm", geometryAttributes: ["position"] }),
+      pipelineCacheKey({ vertexStageId: 1, fragmentStageId: 2, sampleCount: 1, colourFormat: "rgba16float", geometryAttributes: ["position"] })
+    ];
+
+    const breakdown = readPipelineCacheBreakdown(rendererWithPipelineKeys(keys));
+
+    expect(breakdown).toEqual({
+      pipelines: 2,
+      distinctPrograms: 1,
+      distinctRenderTargetStates: 2,
+      distinctObjectStates: 1
+    });
+  });
+
+  it("counts two materials in one target as two programs", () => {
+    const keys = [
+      pipelineCacheKey({ vertexStageId: 1, fragmentStageId: 2, sampleCount: 4, colourFormat: "bgra8unorm", geometryAttributes: ["position"] }),
+      pipelineCacheKey({ vertexStageId: 3, fragmentStageId: 4, sampleCount: 4, colourFormat: "bgra8unorm", geometryAttributes: ["position"] })
+    ];
+
+    const breakdown = readPipelineCacheBreakdown(rendererWithPipelineKeys(keys));
+
+    expect(breakdown?.distinctPrograms).toBe(2);
+    expect(breakdown?.distinctRenderTargetStates).toBe(1);
+  });
+
+  it("counts one material on two attribute layouts as two object states", () => {
+    // Same program, same target, different geometry — still two pipelines.
+    // `getGeometryCacheKey` is also the field that carries commas of its own.
+    const keys = [
+      pipelineCacheKey({ vertexStageId: 1, fragmentStageId: 2, sampleCount: 4, colourFormat: "bgra8unorm", geometryAttributes: ["position"] }),
+      pipelineCacheKey({ vertexStageId: 1, fragmentStageId: 2, sampleCount: 4, colourFormat: "bgra8unorm", geometryAttributes: ["normal", "position", "uv"] })
+    ];
+
+    const breakdown = readPipelineCacheBreakdown(rendererWithPipelineKeys(keys));
+
+    expect(breakdown).toEqual({
+      pipelines: 2,
+      distinctPrograms: 1,
+      distinctRenderTargetStates: 1,
+      distinctObjectStates: 2
+    });
+  });
+
+  it("answers null on a renderer with no pipeline cache, rather than zero", () => {
+    // The classic renderer, and any three.js that renames the field. A caller
+    // must never read "nothing was built" from "nothing was measured".
+    expect(readPipelineCacheBreakdown({ info: { programs: [] } })).toBeNull();
+    expect(readPipelineCacheBreakdown(null)).toBeNull();
   });
 });

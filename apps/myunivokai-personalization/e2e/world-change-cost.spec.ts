@@ -221,6 +221,23 @@ async function readResidency(page: Page): Promise<GraphicsResidency | null> {
   });
 }
 
+/**
+ * What the pipeline count is made of. See `graphicsResidency.ts` — the count
+ * alone cannot say whether it is shader programs or the states they are drawn
+ * under, and those two have completely different remedies.
+ */
+async function readPipelineBreakdown(page: Page) {
+  return page.evaluate(() => {
+    const probe = (window as unknown as { __pipelineCacheBreakdown?: () => unknown }).__pipelineCacheBreakdown;
+    return (probe ? probe() : null) as never;
+  }) as Promise<{
+    pipelines: number;
+    distinctPrograms: number;
+    distinctRenderTargetStates: number;
+    distinctObjectStates: number;
+  } | null>;
+}
+
 async function measureWorldChange(page: Page, family: string): Promise<WorldChangeReport> {
   const transitionGround = page.locator(".world-loader-ground");
   const clickedAt = await page.evaluate(() => performance.now());
@@ -279,6 +296,14 @@ test("a world change gives one canvas a renderer, not two", async ({ page }, tes
           ` · geometries ${String(residency.objects?.geometries).padStart(4)}` +
           ` · render targets ${String(residency.objects?.renderTargets).padStart(3)}` +
           ` · programs ${String(residency.objects?.programs).padStart(4)}`
+      );
+    }
+    const breakdown = await readPipelineBreakdown(page);
+    if (breakdown) {
+      console.log(
+        `  ${" ".repeat(9)} of which ${String(breakdown.distinctPrograms).padStart(4)} shader programs` +
+          ` × ${String(breakdown.distinctRenderTargetStates).padStart(2)} render-target states` +
+          ` × ${String(breakdown.distinctObjectStates).padStart(4)} object states`
       );
     }
     expect(

@@ -90,7 +90,7 @@ export type GraphicsResidency = {
 };
 
 type RendererWithResidency = {
-  _pipelines?: { caches?: { size?: number } };
+  _pipelines?: { caches?: { size?: number; keys?: () => Iterable<string> } };
   info?: {
     memory?: Record<string, number>;
     programs?: { length?: number };
@@ -186,4 +186,105 @@ export const RESIDENCY_MEGABYTE_DECIMALS = 1;
 
 export function megabytesOf(bytes: number): number {
   return Number((bytes / BYTES_PER_MEGABYTE).toFixed(RESIDENCY_MEGABYTE_DECIMALS));
+}
+
+
+/**
+ * WHAT A SCENE'S PIPELINE COUNT IS ACTUALLY MADE OF.
+ *
+ * The forest holds 126 pipelines and the classic renderer draws the same scene
+ * with 59 programs, and that gap is the cost of a world change (§13.2). Whether
+ * it can be closed depends entirely on which axis it lies along, and the count
+ * alone cannot say: a pipeline is a SHADER PROGRAM crossed with the state it is
+ * drawn under, and those two have completely different remedies. Fewer
+ * materials fixes one of them and nothing fixes the other.
+ *
+ * The cache key says which. `Pipelines._getRenderCacheKey`
+ * (`three.webgpu.js:32563`) is
+ *
+ *     stageVertex.id + ',' + stageFragment.id + ',' + backend.getRenderCacheKey( renderObject )
+ *
+ * and `WebGPUBackend.getRenderCacheKey` (`:85825-85854`) joins twenty-nine
+ * fields with commas: twenty-two of material blend, depth, stencil and side
+ * state, then the four that belong to the RENDER TARGET — sample count, colour
+ * space, colour format, depth-stencil format — then topology, the geometry's
+ * attribute layout and the clipping context.
+ *
+ * # Why this counts from the FRONT and not from the end
+ *
+ * `RenderObject.getGeometryCacheKey()` (`:30286-30300`) builds its own string
+ * by appending `name + ','` per attribute, so it CONTAINS commas and the last
+ * fields cannot be addressed by counting backwards. Everything before it is a
+ * boolean, a number or an enum, so counting forwards is exact.
+ */
+
+/** Where each field lands once the whole pipeline key is split on commas. */
+const PIPELINE_KEY_VERTEX_STAGE_INDEX = 0;
+const PIPELINE_KEY_FRAGMENT_STAGE_INDEX = 1;
+/** `getRenderCacheKey` field 22 onwards, offset by the two stage ids in front. */
+const PIPELINE_KEY_SAMPLE_COUNT_INDEX = 24;
+const PIPELINE_KEY_DEPTH_STENCIL_FORMAT_INDEX = 27;
+
+export type PipelineCacheBreakdown = {
+  /** Entries in the cache — the same number `GraphicsResidency.pipelines` reports. */
+  pipelines: number;
+  /**
+   * Distinct (vertex, fragment) stage pairs: how many SHADER PROGRAMS the scene
+   * needs. This is the number that falls when a family has fewer distinct
+   * materials, and the only one that does.
+   */
+  distinctPrograms: number;
+  /**
+   * Distinct render-target states: sample count, colour space, colour format
+   * and depth-stencil format. This is the number that rises when a post chain
+   * draws the scene into targets of its own, and no amount of material sharing
+   * touches it.
+   */
+  distinctRenderTargetStates: number;
+  /**
+   * Distinct per-object states — everything else in the key: blending, depth,
+   * stencil, side, topology, the geometry's attribute layout, clipping. Two
+   * meshes sharing one material still need two pipelines if their geometry
+   * carries different attributes.
+   */
+  distinctObjectStates: number;
+};
+
+export function readPipelineCacheBreakdown(renderer: unknown): PipelineCacheBreakdown | null {
+  const candidate = renderer as RendererWithResidency | null | undefined;
+  const cacheKeys = candidate?._pipelines?.caches?.keys;
+  if (typeof cacheKeys !== "function") {
+    // The classic renderer, or a three.js that renamed the field. Null rather
+    // than zero: a caller must not read "no pipelines" from "not measured".
+    return null;
+  }
+
+  const programs = new Set<string>();
+  const renderTargetStates = new Set<string>();
+  const objectStates = new Set<string>();
+  let pipelines = 0;
+
+  for (const cacheKey of candidate!._pipelines!.caches!.keys!()) {
+    pipelines += 1;
+    const fields = String(cacheKey).split(",");
+    programs.add(
+      `${fields[PIPELINE_KEY_VERTEX_STAGE_INDEX]},${fields[PIPELINE_KEY_FRAGMENT_STAGE_INDEX]}`
+    );
+    renderTargetStates.add(
+      fields.slice(PIPELINE_KEY_SAMPLE_COUNT_INDEX, PIPELINE_KEY_DEPTH_STENCIL_FORMAT_INDEX + 1).join(",")
+    );
+    // Everything after the two stage ids that is NOT the render-target group.
+    objectStates.add(
+      fields.slice(2, PIPELINE_KEY_SAMPLE_COUNT_INDEX).join(",") +
+        "|" +
+        fields.slice(PIPELINE_KEY_DEPTH_STENCIL_FORMAT_INDEX + 1).join(",")
+    );
+  }
+
+  return {
+    pipelines,
+    distinctPrograms: programs.size,
+    distinctRenderTargetStates: renderTargetStates.size,
+    distinctObjectStates: objectStates.size
+  };
 }
