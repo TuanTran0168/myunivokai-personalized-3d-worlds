@@ -81,6 +81,21 @@ import {
  *
  * NOT IN CI, like everything else in this folder
  * (`agent-system/rules/ci-quality-gates.md`).
+ *
+ * # The canvas is still being presented after the change
+ *
+ * Both assertions above passed for a whole branch while the canvas was DEAD.
+ * The scene still capture left the renderer's `_renderTarget` on its own target
+ * (`SceneStillBridge.tsx` carries the mechanism), so from the first world change
+ * on, every frame was drawn — 167 a second, into an offscreen `rgba8unorm`
+ * target — and none reached the screen: zero canvas presents per second against
+ * 165 before the change, the previous world frozen under the new one's labels.
+ * No renderer was built and nothing leaked, so neither number moved.
+ *
+ * On the WebGPU backend a frame that reaches the canvas is a frame that asked
+ * `GPUCanvasContext.getCurrentTexture()` for its texture, so that call is the
+ * present counter. A settled world with a running frame loop asks it every
+ * frame; one that asks it zero times in a second is the regression.
  */
 
 /**
@@ -136,6 +151,13 @@ const RENDERERS_BUILT_PER_WORLD_CHANGE = 0;
  */
 const FOREST_REVISIT_RESIDENCY_CEILING = 1.1;
 
+/**
+ * How long the present counter is read for after a world has settled. One
+ * second is about 60 to 165 frames on a healthy run and zero on the broken one,
+ * so the window does not need to be long to tell them apart.
+ */
+const CANVAS_PRESENT_SAMPLE_MILLISECONDS = 1_000;
+
 const SETTLE_AFTER_ARRIVAL_MILLISECONDS = 4_000;
 const FIRST_MOUNT_SETTLE_MILLISECONDS = 8_000;
 const WORLD_CHANGE_TIMEOUT_MILLISECONDS = 900_000;
@@ -147,8 +169,25 @@ const PHASE_TIMEOUT_MILLISECONDS = 120_000;
  */
 const INSTRUMENT_RENDERER_CONSTRUCTIONS = () => {
   type LongTask = { start: number; duration: number };
-  const state: { renderersBuiltAt: number[]; longTasks: LongTask[] } = { renderersBuiltAt: [], longTasks: [] };
+  const state: { renderersBuiltAt: number[]; longTasks: LongTask[]; canvasPresents: number } = {
+    renderersBuiltAt: [],
+    longTasks: [],
+    canvasPresents: 0
+  };
   (window as unknown as { __worldChange: typeof state }).__worldChange = state;
+
+  // A counter rather than a timestamp per call: this fires every frame for the
+  // length of the run. See the header for why this call is a present.
+  const canvasContextPrototype = (
+    window as unknown as { GPUCanvasContext?: { prototype: { getCurrentTexture: (...args: unknown[]) => unknown } } }
+  ).GPUCanvasContext?.prototype;
+  if (canvasContextPrototype) {
+    const originalGetCurrentTexture = canvasContextPrototype.getCurrentTexture;
+    canvasContextPrototype.getCurrentTexture = function countedGetCurrentTexture(this: unknown, ...args: unknown[]) {
+      state.canvasPresents += 1;
+      return originalGetCurrentTexture.apply(this, args);
+    };
+  }
 
   // One entry per CANVAS, not per write: see the header for the renderer that
   // writes the attribute twice and the count that believed it.
@@ -253,6 +292,17 @@ async function readSceneObjectCounts(page: Page) {
   } | null>;
 }
 
+/** How many times the canvas was presented over one sample window, from now. */
+async function countCanvasPresentsOverSample(page: Page): Promise<number> {
+  const readPresents = () =>
+    page.evaluate(
+      () => (window as unknown as { __worldChange: { canvasPresents: number } }).__worldChange.canvasPresents
+    );
+  const presentsBefore = await readPresents();
+  await page.waitForTimeout(CANVAS_PRESENT_SAMPLE_MILLISECONDS);
+  return (await readPresents()) - presentsBefore;
+}
+
 async function measureWorldChange(page: Page, family: string): Promise<WorldChangeReport> {
   const transitionGround = page.locator(".world-loader-ground");
   const clickedAt = await page.evaluate(() => performance.now());
@@ -291,6 +341,18 @@ test("a world change gives one canvas a renderer, not two", async ({ page }, tes
   await page.goto("/");
   await page.locator("canvas[data-engine]").waitFor({ timeout: PHASE_TIMEOUT_MILLISECONDS });
   await page.waitForTimeout(FIRST_MOUNT_SETTLE_MILLISECONDS);
+
+  // Read on the first world before any change, so that a zero after a change
+  // can only mean the change stopped it. A first world that presents nothing is
+  // a backend that never calls `getCurrentTexture` — the WebGL2 fallback — and
+  // there this counter has nothing to say, which is reported rather than failed.
+  const presentsOnFirstWorld = await countCanvasPresentsOverSample(page);
+  const countsCanvasPresents = presentsOnFirstWorld > 0;
+  console.log(
+    countsCanvasPresents
+      ? `  first world: ${presentsOnFirstWorld} canvas presents in ${CANVAS_PRESENT_SAMPLE_MILLISECONDS} ms`
+      : "  first world: no canvas presents counted — not the WebGPU backend, so the present check is skipped"
+  );
 
   // The reported sequence, and then a family already visited once: a warm
   // change and a cold one are different questions and the count answers both.
@@ -348,6 +410,20 @@ test("a world change gives one canvas a renderer, not two", async ({ page }, tes
         "pipeline recompiled, for a scene the visitor is already looking at. It also makes `onSceneReady` " +
         `fire for the wrong canvas. Built at: ${report.builtAt.join(", ")} ms after the click`
     ).toBe(RENDERERS_BUILT_PER_WORLD_CHANGE);
+
+    if (countsCanvasPresents) {
+      const presentsAfterChange = await countCanvasPresentsOverSample(page);
+      console.log(
+        `  ${" ".repeat(9)} ${presentsAfterChange} canvas presents in ${CANVAS_PRESENT_SAMPLE_MILLISECONDS} ms`
+      );
+      expect(
+        presentsAfterChange,
+        `After changing to ${family} the canvas was presented ${presentsAfterChange} times in ` +
+          `${CANVAS_PRESENT_SAMPLE_MILLISECONDS} ms, against ${presentsOnFirstWorld} on the first world. The frame ` +
+          "loop is drawing somewhere other than the screen — the last time, into the scene still capture's target, " +
+          "because a capture left `_renderTarget` set (see `SceneStillBridge.tsx`)."
+      ).toBeGreaterThan(0);
+    }
   }
 
   // The leak question, which only a persistent host has to answer. See the
