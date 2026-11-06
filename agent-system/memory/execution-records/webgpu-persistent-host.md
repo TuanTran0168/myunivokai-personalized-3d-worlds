@@ -1,7 +1,7 @@
 # WebGPU persistent graphics host — execution record
 
 > **Document status:** Historical record
-> **Last source review:** 2026-09-21
+> **Last source review:** 2026-11-06
 
 The round that implemented
 [webgpu-persistent-device-resource-lifecycle-research.md](../../research/webgpu-persistent-device-resource-lifecycle-research.md)
@@ -104,6 +104,43 @@ whole `webgpu` project on a production build reports zero validation errors.
 What shipped is a floor, not a cure: `graphicsRenderFailure.ts` turns a refused
 frame into a host rebuild, budgeted at two before falling back to WebGL2, using
 the same mechanism `graphicsDeviceLoss.ts` already uses one layer down.
+
+**It also kept a fault that a fresh renderer had always reset: the scene still
+capture froze the canvas for the rest of the session.** Found 2026-11-06 while
+diagnosing "extremely laggy when clicking over to forest and ocean".
+
+`SceneStillBridge.captureOneFrame` restored only the OUTPUT render target. The
+ocean has no post chain, so its capture draws through `renderer.render()`
+directly. `_renderScene` ends with `setRenderTarget( outputRenderTarget )`, where
+`outputRenderTarget` is `this._renderTarget || this._outputRenderTarget`
+(`Renderer.js:1544`, `:1776` in 0.185.1). That call left `_renderTarget` on the
+capture target. Every frame after it resolved there first: drawn and submitted
+at full rate, never presented. While the canvas was rebuilt per world, the next
+renderer started with `_renderTarget` null and nobody saw it. Since `27e7071`
+nothing resets it.
+
+Measured on the real GPU (RTX 4060 Laptop, production build,
+`world-change-cost.spec.ts` with the present counter added in the same change):
+
+```txt
+                      canvas presents per 1000 ms
+                   first world   Forest   Ocean   Universe   Forest
+restore removed            169      149       0   (test fails here)
+restore in place           168       92     169        167      158
+```
+
+An earlier probe on three 0.186.0 showed the same thing from the GPU side: zero
+presents and the final pass drawing 167 times a second into
+`rgba8unorm 1440x900`, which is the capture target. **The freeze trips on the
+first visit to the ocean, and any world after it inherits it.** To the visitor
+the click "does nothing": the previous world stays on screen under the new
+world's labels. Neither existing assertion in `world-change-cost.spec.ts` (renderers
+built, forest residency) moved, which is why the present counter was added.
+
+A side observation from the same run, not acted on: the forest holds
+**32 programs keyed `[1,,rgba8unorm,depth24plus]`** — compiled only for the
+capture target's render-target state, a second copy of most of the scene paid
+for one still per world change.
 
 ---
 
@@ -221,6 +258,9 @@ lets go of most of its own.
 ## What is still open
 
 - The corruption behind the refused frame. Four attempts, no reproduction.
+- The capture's own 32 forest programs under `[1,,rgba8unorm,depth24plus]`
+  (see "What it cost"). Whether the capture can reuse the frame's own state
+  instead of compiling a second one is unmeasured.
 - The residual 40 pipelines and 33.7 MB per round trip — **now with a lead.** The breakdown added on
   2026-09-21 shows the second forest holding **161 shader programs against the first forest's 120**,
   for the same world. Ocean holds 49 and universe 95, so roughly 41 of the universe's programs are
