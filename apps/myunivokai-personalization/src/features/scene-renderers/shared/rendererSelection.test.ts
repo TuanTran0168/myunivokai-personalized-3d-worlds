@@ -316,7 +316,7 @@ describe("rendererRemountSuffix", () => {
   });
 
   /**
-   * EMPTY FOR EVERY ORDINARY CHOICE. The suffix joins `canvasRemountKey`, and a
+   * EMPTY FOR EVERY ORDINARY CHOICE. The suffix joins `graphicsHostKey`, and a
    * non-empty one for the classic or the plain node path would change every
    * key in the app — remounting a canvas costs up to 2.1 seconds of blocked
    * main thread (§24.1), so a cosmetic suffix is not cosmetic.

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   AdditiveBlending,
@@ -20,6 +20,7 @@ import {
 } from "three";
 import type { ForestLightingConfig, ForestTerrainConfig, ForestTreesConfig, ForestWeatherConfig } from "@/lib/types";
 import { randomFromSeed } from "@/lib/scene";
+import { SoftCirclePoints } from "@/features/scene-renderers/shared/SoftCirclePoints";
 import { getSoftCircleTexture } from "@/features/scene-renderers/shared/softCircleTexture";
 import { getLightShaftTexture } from "@/features/scene-renderers/shared/lightShaftTexture";
 import { clampValue, treelineRadiusFromTerrain } from "./forestMath";
@@ -76,6 +77,7 @@ const SNOW_SWAY_AMPLITUDE = 0.9;
 const SNOW_SWAY_FREQUENCY = 0.7;
 const SNOW_WIND_CARRY_UNITS_PER_SECOND = 1.6;
 const SNOW_POINT_SIZE = 0.14;
+const POSITION_COMPONENTS_PER_FLAKE = 3;
 const SNOW_COLOR = "#F4F8FC";
 const SNOW_OPACITY = 0.9;
 
@@ -158,6 +160,20 @@ function RainStreaksLayer({ streakCount, areaRadius, seed, intensity, windDirect
     const orientation = new Quaternion().setFromUnitVectors(new Vector3(0, -1, 0), velocityDirection);
     return { instancedMesh: mesh, streakOrientation: orientation };
   }, [areaRadius, fallSpeed, seed, streakCount, windCarrySpeed, windDirectionX, windDirectionZ]);
+  /**
+   * Frees what this component built, once nothing is drawing it. An
+   * `InstancedMesh` also owns its instance matrix and colour buffers, so the
+   * mesh is disposed alongside the geometry and material it was given. Same
+   * shape as `AsteroidBelt.tsx:233`.
+   */
+  useEffect(() => {
+    return () => {
+      instancedMesh.geometry.dispose();
+      (instancedMesh.material as { dispose: () => void }).dispose();
+      instancedMesh.dispose();
+    };
+  }, [instancedMesh]);
+
 
   useFrame((_, deltaTimeSeconds) => {
     const positions = positionsRef.current;
@@ -202,60 +218,57 @@ type SnowfallLayerProps = {
 function SnowfallLayer({ flakeCount, areaRadius, seed, intensity, windDirectionRadians, windStrength }: SnowfallLayerProps) {
   const elapsedSecondsRef = useRef(0);
 
-  const { geometry, material, swayPhases } = useMemo(() => {
+  const { positions, swayPhases } = useMemo(() => {
     const nextRandomValue = randomFromSeed(seed);
-    const positions = new Float32Array(flakeCount * 3);
+    const scatteredPositions = new Float32Array(flakeCount * POSITION_COMPONENTS_PER_FLAKE);
     const phases = new Float32Array(flakeCount);
     for (let flakeIndex = 0; flakeIndex < flakeCount; flakeIndex += 1) {
       const angle = nextRandomValue() * Math.PI * 2;
       const radius = Math.sqrt(nextRandomValue()) * areaRadius;
-      positions[flakeIndex * 3] = Math.cos(angle) * radius;
-      positions[flakeIndex * 3 + 1] = nextRandomValue() * PRECIPITATION_CEILING;
-      positions[flakeIndex * 3 + 2] = Math.sin(angle) * radius;
+      const positionOffset = flakeIndex * POSITION_COMPONENTS_PER_FLAKE;
+      scatteredPositions[positionOffset] = Math.cos(angle) * radius;
+      scatteredPositions[positionOffset + 1] = nextRandomValue() * PRECIPITATION_CEILING;
+      scatteredPositions[positionOffset + 2] = Math.sin(angle) * radius;
       phases[flakeIndex] = nextRandomValue() * Math.PI * 2;
     }
-    const bufferGeometry = new BufferGeometry();
-    bufferGeometry.setAttribute("position", new Float32BufferAttribute(positions, 3));
-    const pointsMaterial = new PointsMaterial({
-      color: new Color(SNOW_COLOR),
-      size: SNOW_POINT_SIZE,
-      transparent: true,
-      opacity: SNOW_OPACITY,
-      map: getSoftCircleTexture() ?? undefined,
-      depthWrite: false,
-      sizeAttenuation: true
-    });
-    return { geometry: bufferGeometry, material: pointsMaterial, swayPhases: phases };
+    return { positions: scatteredPositions, swayPhases: phases };
   }, [areaRadius, flakeCount, seed]);
 
   useFrame((_, deltaTimeSeconds) => {
     elapsedSecondsRef.current += deltaTimeSeconds;
     const elapsedSeconds = elapsedSecondsRef.current;
-    const positionAttribute = geometry.getAttribute("position");
     const fallSpeed = SNOW_FALL_SPEED_BASE + intensity * SNOW_FALL_SPEED_PER_INTENSITY;
     const windCarryX = Math.cos(windDirectionRadians) * SNOW_WIND_CARRY_UNITS_PER_SECOND * windStrength;
     const windCarryZ = Math.sin(windDirectionRadians) * SNOW_WIND_CARRY_UNITS_PER_SECOND * windStrength;
     for (let flakeIndex = 0; flakeIndex < flakeCount; flakeIndex += 1) {
-      let flakeY = positionAttribute.getY(flakeIndex) - fallSpeed * deltaTimeSeconds;
+      const positionOffset = flakeIndex * POSITION_COMPONENTS_PER_FLAKE;
+      let flakeY = positions[positionOffset + 1] - fallSpeed * deltaTimeSeconds;
       if (flakeY < 0) {
         flakeY += PRECIPITATION_CEILING;
       }
-      positionAttribute.setY(flakeIndex, flakeY);
+      positions[positionOffset + 1] = flakeY;
       const swayPhase = swayPhases[flakeIndex];
       const swayStep = Math.sin(elapsedSeconds * SNOW_SWAY_FREQUENCY + swayPhase) * SNOW_SWAY_AMPLITUDE * deltaTimeSeconds;
-      positionAttribute.setX(
-        flakeIndex,
-        wrapIntoArea(positionAttribute.getX(flakeIndex) + swayStep + windCarryX * deltaTimeSeconds, areaRadius)
+      positions[positionOffset] = wrapIntoArea(
+        positions[positionOffset] + swayStep + windCarryX * deltaTimeSeconds,
+        areaRadius
       );
-      positionAttribute.setZ(
-        flakeIndex,
-        wrapIntoArea(positionAttribute.getZ(flakeIndex) + windCarryZ * deltaTimeSeconds, areaRadius)
+      positions[positionOffset + 2] = wrapIntoArea(
+        positions[positionOffset + 2] + windCarryZ * deltaTimeSeconds,
+        areaRadius
       );
     }
-    positionAttribute.needsUpdate = true;
   });
 
-  return <points geometry={geometry} material={material} />;
+  return (
+    <SoftCirclePoints
+      positions={positions}
+      color={SNOW_COLOR}
+      pointSize={SNOW_POINT_SIZE}
+      opacity={SNOW_OPACITY}
+      animated
+    />
+  );
 }
 
 type LightningFlashesProps = {

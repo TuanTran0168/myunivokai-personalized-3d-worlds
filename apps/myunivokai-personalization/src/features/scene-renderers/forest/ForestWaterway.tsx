@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import { BufferAttribute, BufferGeometry, DoubleSide, Vector2, type Texture } from "three";
 import type { ForestSeasonConfig, ForestTerrainConfig } from "@/lib/types";
@@ -210,6 +210,19 @@ export function ForestWaterway({ terrain, season, terrainHeightSampler }: Forest
     clone.needsUpdate = true;
     return clone;
   }, []);
+  /**
+   * Both ribbons, both beds, and this river's own clone of the shared ripple
+   * image. The shared texture itself is a module singleton and is left alone.
+   */
+  useEffect(() => {
+    return () => {
+      for (const geometry of [...riverGeometries, ...riverBedGeometries]) {
+        geometry.dispose();
+      }
+      riverRippleTexture.dispose();
+    };
+  }, [riverBedGeometries, riverGeometries, riverRippleTexture]);
+
   const elapsedSecondsRef = useRef(0);
 
   useFrame((_, deltaTimeSeconds) => {

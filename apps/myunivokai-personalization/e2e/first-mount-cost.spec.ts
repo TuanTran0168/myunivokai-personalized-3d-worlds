@@ -53,6 +53,21 @@ const FIRST_MOUNT_SMOKE_CEILING_MILLISECONDS = 30_000;
 
 const HARNESS_READY_TIMEOUT_MILLISECONDS = 60_000;
 const SCENE_ARRIVAL_MILLISECONDS = 2_500;
+
+/**
+ * How long to wait for the node pipeline warm-up to settle before advancing.
+ *
+ * §26 Phase 13. On the node path `UniverseCanvas` holds its frames until
+ * `compileAsync` resolves, so advancing the clock before then would measure a
+ * wait rather than a render, and would move the warm-up INSIDE the "sixty
+ * pinned frames" number instead of beside it. Comfortably above the app's own
+ * `NODE_PIPELINE_WARM_UP_CEILING_MILLISECONDS` of 10 s, because what is being
+ * waited for is a report that the ceiling itself guarantees will arrive — this
+ * only has to outlast it.
+ */
+const WARM_UP_TIMEOUT_MILLISECONDS = 30_000;
+
+type NodePipelineWarmUpReport = { outcome: string; milliseconds: number };
 const MEASUREMENT_TIMEOUT_MILLISECONDS = 240_000;
 
 const RENDERERS = ["webgl", "webgpu-forcewebgl", "webgpu"] as const;
@@ -67,6 +82,7 @@ const FIXTURES = [
 type ParityHarnessWindow = Window & {
   __parityHarness?: {
     advanceToPinnedTime: () => Promise<void>;
+    readPipelineWarmUp: () => NodePipelineWarmUpReport | null;
     backend: string;
   };
   __longTaskTotalMilliseconds?: number;
@@ -138,6 +154,27 @@ for (const fixture of FIXTURES) {
       await page.waitForFunction(() => (window as ParityHarnessWindow).__parityHarness !== undefined, undefined, {
         timeout: HARNESS_READY_TIMEOUT_MILLISECONDS
       });
+      // THE WARM-UP FIRST, AND ITS COST STAYS INSIDE THE NUMBERS BELOW. It runs
+      // before this read, so whatever it spent on the main thread is already in
+      // `blockedBeforeFrames` — which is the honest place for it. The claim this
+      // file tests is that the TOTAL goes down, not that the work moved
+      // somewhere the measurement cannot see.
+      //
+      // The classic leg has no warm-up to wait for and must not wait for one:
+      // the component is mounted only where a node renderer is being built.
+      //
+      // The forest is excluded for the same reason, one layer up: it mounts no
+      // warm-up either, and the measurement that decided that is in
+      // `warmsUpNodePipelines` in UniverseCanvas.
+      if (renderer !== "webgl" && fixture.name !== "forest-world") {
+        await page.waitForFunction(
+          () => (window as ParityHarnessWindow).__parityHarness?.readPipelineWarmUp() !== null,
+          undefined,
+          { timeout: WARM_UP_TIMEOUT_MILLISECONDS }
+        );
+      }
+      const warmUp = await page.evaluate(() => (window as ParityHarnessWindow).__parityHarness!.readPipelineWarmUp());
+
       const readyMilliseconds = Date.now() - navigationStart - SCENE_ARRIVAL_MILLISECONDS;
 
       const blockedBeforeFrames = await page.evaluate(
@@ -162,6 +199,7 @@ for (const fixture of FIXTURES) {
       console.log(
         `${fixture.name} · ${renderer} (${backend})\n` +
           `    to first registration   ${readyMilliseconds.toFixed(0)} ms\n` +
+          `    pipeline warm-up        ${warmUp ? `${warmUp.milliseconds} ms (${warmUp.outcome})` : "not run"}\n` +
           `    sixty pinned frames     ${frameMilliseconds.toFixed(0)} ms\n` +
           `    main thread blocked     ${blockedTotal.toFixed(0)} ms in ${longTaskCount} long tasks` +
           ` (${blockedBeforeFrames.toFixed(0)} ms of it before the frames)`

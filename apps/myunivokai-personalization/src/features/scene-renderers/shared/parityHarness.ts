@@ -88,7 +88,15 @@ export type ParityHarnessRequest = {
   pinnedSeconds: number;
 };
 
-function harnessIsEnabled(): boolean {
+/**
+ * Whether this build carries the harness at all.
+ *
+ * Exported because a second instrument now needs it: `GraphicsResidencyProbe`
+ * has to mount on an ORDINARY visit — no query parameter, no pinned clock —
+ * and the build flag is the only thing standing between it and a production
+ * bundle.
+ */
+export function harnessIsEnabled(): boolean {
   // Statically analysable on purpose — see the note on
   // HARNESS_ENABLED_ENVIRONMENT_VARIABLE_NAME.
   return process.env.NEXT_PUBLIC_PARITY_HARNESS === "1";

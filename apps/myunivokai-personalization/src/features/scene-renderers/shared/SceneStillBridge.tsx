@@ -11,6 +11,7 @@ import {
   registerSceneStillSource,
   stillBytesHoldAPicture,
   toTopDownImageBytes,
+  useComposedFrameChainPending,
   useComposedFrameDrawer,
   type SceneStillPicture
 } from "./sceneStillCapture";
@@ -45,6 +46,25 @@ import {
  * still is therefore the same arithmetic as the frame on screen rather than a
  * second one written here.
  *
+ * # `_renderTarget` IS NOT NULL AFTERWARDS, AND RESTORING IT IS NOT OPTIONAL
+ *
+ * "Leaves `_renderTarget` null" holds only WHILE the frame is drawn. On its way
+ * out, `_renderScene` resolves `outputRenderTarget` as
+ * `this._renderTarget || this._outputRenderTarget` (`Renderer.js:1544` in
+ * 0.185.1) and calls `setRenderTarget( outputRenderTarget, … )` (`:1776`) — so
+ * a capture ends with `_renderTarget` set to the CAPTURE target. Restoring only
+ * the output target then leaves every later frame resolving to the capture
+ * target first: the canvas stops being presented for the rest of the session
+ * while rAF and `GPUQueue.submit` carry on at full rate.
+ *
+ * Measured on the real GPU, production build, before this was restored: 165
+ * canvas presents per second on the first world, **zero** after the first world
+ * change, and the final pass drawing 167 times a second into an
+ * `rgba8unorm 1440x900` target — this file's — while the screen kept the
+ * previous world under the new world's labels. It went unnoticed until the
+ * graphics host became persistent (`27e7071`): before that every world change
+ * built a new renderer, and a new renderer starts with `_renderTarget` null.
+ *
  * # THE CAPTURE TARGET IS LINEAR ON PURPOSE, AND IT IS NOT A COLOUR BUG
  *
  * `_renderOutput` ENCODES to the output colour space in the shader. A target
@@ -68,6 +88,7 @@ export function SceneStillBridge() {
   const scene = useThree((state) => state.scene);
   const camera = useThree((state) => state.camera);
   const composedFrameDrawer = useComposedFrameDrawer();
+  const composedFrameChainPending = useComposedFrameChainPending();
 
   useEffect(() => {
     const nodeModules = loadedNodeMaterialModules();
@@ -85,6 +106,10 @@ export function SceneStillBridge() {
       getDrawingBufferSize: (target: { x: number; y: number }) => { x: number; y: number };
       getOutputRenderTarget: () => unknown;
       setOutputRenderTarget: (renderTarget: unknown) => void;
+      getRenderTarget: () => unknown;
+      getActiveCubeFace: () => number;
+      getActiveMipmapLevel: () => number;
+      setRenderTarget: (renderTarget: unknown, activeCubeFace?: number, activeMipmapLevel?: number) => void;
       render: (scene: unknown, camera: unknown) => void;
       readRenderTargetPixelsAsync: (
         renderTarget: unknown,
@@ -99,6 +124,14 @@ export function SceneStillBridge() {
     let captureTarget: InstanceType<typeof RenderTarget> | null = null;
 
     async function captureOneFrame(): Promise<SceneStillPicture | null> {
+      // A chain that is still being built has drawn nothing on screen, and the
+      // direct render below would compile every program of the scene for a
+      // render-target state the chain never uses — the cost
+      // `ComposedFrameChainPendingContext` exists to avoid. Every caller already
+      // treats null as "cut rather than warp" or "export failed".
+      if (composedFrameChainPending.current) {
+        return null;
+      }
       nodeRenderer.getDrawingBufferSize(drawingBufferSize);
       const pixelWidth = Math.max(1, Math.round(drawingBufferSize.x));
       const pixelHeight = Math.max(1, Math.round(drawingBufferSize.y));
@@ -119,7 +152,13 @@ export function SceneStillBridge() {
         captureTarget.setSize(pixelWidth, pixelHeight);
       }
 
+      // All four are restored, not just the output target: the header's last
+      // section is why the draw below leaves `_renderTarget` pointing at the
+      // capture target, and what the canvas does when it is not put back.
       const previousOutputRenderTarget = nodeRenderer.getOutputRenderTarget();
+      const previousRenderTarget = nodeRenderer.getRenderTarget();
+      const previousActiveCubeFace = nodeRenderer.getActiveCubeFace();
+      const previousActiveMipmapLevel = nodeRenderer.getActiveMipmapLevel();
       nodeRenderer.setOutputRenderTarget(captureTarget);
       try {
         // Whoever owns the frame draws it. Null is the ocean, which mounts no
@@ -135,6 +174,7 @@ export function SceneStillBridge() {
         // would leave every frame drawn in the meantime going into the capture
         // target, and the canvas would freeze for the length of a GPU map.
         nodeRenderer.setOutputRenderTarget(previousOutputRenderTarget);
+        nodeRenderer.setRenderTarget(previousRenderTarget, previousActiveCubeFace, previousActiveMipmapLevel);
       }
 
       const readbackBytes = await nodeRenderer.readRenderTargetPixelsAsync(
@@ -182,7 +222,7 @@ export function SceneStillBridge() {
       captureTarget?.dispose();
       captureTarget = null;
     };
-  }, [camera, composedFrameDrawer, renderer, scene]);
+  }, [camera, composedFrameChainPending, composedFrameDrawer, renderer, scene]);
 
   return null;
 }

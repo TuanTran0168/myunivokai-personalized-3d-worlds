@@ -512,12 +512,113 @@ different AO implementations, not evidence that the gate is free.
 
 **10.5 s is still a multi-second freeze against the classic renderer's 3.3 s.**
 A third of a bad number is a better bad number. Phase 13's unattributed
-remainder — leading hypothesis texture upload — is what Stage 6 is aimed at, and
+remainder is NOT texture upload — see §2d, which rules it out — and Stage 6 is
 it is where the rest of this goes.
 
 **Reversing this is one function.** `backendAffordsAmbientOcclusion` returning
 true restores the pass, the 5.4 seconds and the parity, and the ledger's own
 halving rule will then demand its entry be deleted.
+
+---
+
+## 2d. The forest fallback's remaining ten seconds is NOT texture upload — **MEASURED 2026-09-20**
+
+**This section retires a hypothesis this plan had been steering by, and it is
+retired by a number that was already in the table.**
+
+§26 Phase 13 attributed part of the forest's WebGL2 first mount and left the
+rest unexplained, with *texture upload* named as the leading guess. Stage 6 — an
+asset pipeline — was promoted to first on the strength of it. Re-measured on the
+shipped configuration:
+
+| forest, first mount | to first registration | main thread blocked | long tasks |
+| --- | --- | --- | --- |
+| classic `WebGLRenderer` | 286 ms | 3534 ms | 2 |
+| node · **WebGL2** | 336 ms | **10293 ms** | **1** |
+| node · WebGPU | 476 ms | **892 ms** | 2 |
+
+**Two things in that table rule texture upload out.**
+
+The first is the WebGPU row. It draws the same forest, from the same files, with
+the same textures, and its ENTIRE main-thread cost is 892 ms. Whatever uploading
+those textures costs, it is inside that — so it cannot be most of the fallback's
+10.3 s. An asset pipeline would be attacking a number bounded by 892 ms.
+
+The second is the shape. **The fallback's 10.3 s is ONE long task**, not an
+accumulation: a single uninterrupted synchronous block. Uploads are many
+separate calls, one per texture, and would show as many tasks the way the
+universe's 6 do.
+
+What is left is what §26 Phase 13 already established about this backend and
+what the GTAO gate in §2c confirmed by moving 5.6 s with one pass: **the WebGL2
+backend creates its pipelines SYNCHRONOUSLY**, and the forest has more distinct
+materials than any other family — canopy, trunks, undergrowth, ground, water,
+terrain, animals, weather. Each one compiles, in order, in that single task.
+
+### What this changes about the plan
+
+**Stage 6 does not pay this down, and its promotion to first was based on the
+retired hypothesis.** It still has its own case — 32.1 MB of 8K JPEGs is 134 MB
+of decoded RGBA for one of them — but that case is about download and memory,
+not about the fallback's freeze, and it should be argued on those terms.
+
+**The lever is asynchronous compilation, and it has already been measured
+working.** §26 Phase 13 built `renderer.compileAsync( scene, camera )` as a
+warm-up and recorded **roughly 45% off the first mount on three fixtures of
+four**. It was reverted on 2026-09-18, and NOT because it failed to save: it
+moved pixels. The universe's two node backends went from 0.45 to 0.88 of 255 on
+a worst block of 52 against a tolerance of 40, and removing the warm-up restored
+every recorded number exactly.
+
+The recorded mechanism is that `compileAsync` advances the node frame —
+`nodeFrame.renderId ++` and `nodeFrame.update()` — and the node post chain's
+film grain is a function of `time`. That explains the direction and not the
+magnitude, which is why the debts were not re-recorded against it.
+
+**That experiment was run on 2026-09-20 and it half worked.** Restoring the node
+clock returns the universe to 0.24 of 255 against a recorded 0.25, and leaves
+the ocean at 0.31 and 0.02 — the grain explanation was right. The forest moved
+anyway, and the warm-up therefore ships for every family but the forest.
+
+**AND LATER THE SAME DAY THE FOREST'S EXCLUSION STOPPED BEING ABOUT PIXELS.**
+Part of its 4.98 was the harness racing the warm-up it never waited for; with
+the wait added it reads 4.60. What settles it is the cost: giving the forest a
+warm-up took its WebGL2 backend from **10524 ms of blocked main thread to
+22485 ms**, with the warm-up itself TIMING OUT at its 10 s ceiling, and pushed
+its WebGPU first frame from ~900 ms to 7089 ms. A warm-up that does not finish
+is not work skipped — the frames build every pipeline again afterwards and the
+tab pays twice.
+
+**So asynchronous compilation is NOT the forest's lever, and the plan should
+stop treating it as the one outstanding idea for that family.** What the same
+day's measurement points at instead: the forest reaches its first frame in
+473 ms on WebGPU and blocks for only 815 ms, and its next sixty frames still
+take 8171 ms of wall clock waiting on the driver. That is pipeline creation
+spread across the frames, and the cache for it lives on the `GPUDevice`, which
+this app destroys on every canvas remount — which is why the second switch to a
+family costs the same as the first. three.js supports sharing one device
+(`WebGPUBackend.init` takes `parameters.device`; `dispose()` destroys only a
+device it created). **It is blocked on resource teardown, not on plumbing:**
+`Renderer.dispose()` frees its maps through `DataMap.dispose()`, which assigns a
+fresh `WeakMap` and destroys no GPU texture or buffer, so a shared device trades
+a stall for unbounded GPU memory. Whoever takes it needs explicit per-renderer
+teardown and a way to measure GPU memory first. The other lever is fewer
+distinct materials, which is Stage 2 and Stage 5.
+
+See the architecture knowledge doc for the full tables.
+
+An earlier, unrelated measurement is easy to confuse with this and says the
+opposite: `compileAsync` on the CLASSIC `WebGLRenderer` blocked for the same
+2.5-3 s as the plain path on this ANGLE/D3D11 target, because
+`KHR_parallel_shader_compile`'s completion query does not honour its
+non-blocking contract there. That is recorded on `UniverseCanvas`'s
+`disableShaderErrorCheckingInProduction` and is about a different renderer.
+
+**And it may be worth nothing at all.** 892 ms against 10.3 s is the whole
+argument for the rollout; the visitors paying the 10.3 s are the ones whose
+browsers have no WebGPU, and the number that matters for them is whether 10.3 s
+is tolerable, not whether it can be made 6. That is a product decision and it is
+not this document's to make.
 
 ---
 
@@ -575,6 +676,13 @@ worth knowing — the warm-up changed the first mount and did not change the set
 | forest | **7.00** / 8.80 / 232.3 | 1.00 / 1.30 / 4.40 | 1.00 / 3.60 / 65.6 |
 | ocean, underwater | 0.70 / 15.60 / 39.7 | 0.70 / 1.80 / 3.10 | 2.00 / 4.70 / 81.4 |
 | ocean, above water | 0.00 / 0.30 / 0.50 | 0.10 / 0.50 / 1.10 | 0.10 / 0.70 / 2.10 |
+
+**Superseded for the forest on 2026-09-20, by a change outside this plan.**
+Taking the trigonometry out of the pond water's per-frame vertex loop moves that
+fixture to **0.50 ms on node/WebGL2 and 0.60 ms on node/WebGPU**, measured
+before and after in one session. The classic leg does not move — its frame is
+seven milliseconds of `EffectComposer`. The rest of the table stands. See the
+architecture knowledge doc.
 
 **THE FOREST COSTS 7.00 ms A FRAME ON THE RENDERER EVERY VISITOR HAS AND 1.00 ms
 ON THE ONE THEY DO NOT.** That is 42% of a 60 fps budget against 6%, and it is

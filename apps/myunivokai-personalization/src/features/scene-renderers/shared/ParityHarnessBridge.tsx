@@ -3,7 +3,9 @@
 import { useEffect } from "react";
 import { useThree } from "@react-three/fiber";
 import { Vector3, WebGLCoordinateSystem, type Object3D } from "three";
-import { captureSceneStillAtNativeResolution } from "@/features/transitions/sceneStill";
+import { captureSceneStill, captureSceneStillAtNativeResolution } from "@/features/transitions/sceneStill";
+import { graphicsResidencyChange, readGraphicsResidency } from "./graphicsResidency";
+import { lastNodePipelineWarmUp } from "./nodePipelineWarmUp";
 import { sceneStillSource } from "./sceneStillCapture";
 import {
   summariseSustainedLoad,
@@ -339,25 +341,87 @@ export function ParityHarnessBridge({ request }: { request: ParityHarnessRequest
       return readFrameCounts(info);
     };
 
+    /**
+     * WHAT ONE ARRIVAL STILL COSTS, AND WHETHER IT BUILDS PIPELINES.
+     *
+     * Phase 0 of
+     * `agent-system/research/webgpu-persistent-device-resource-lifecycle-research.md`.
+     * That report measured the capture at 7413 ms of a 10023 ms forest world
+     * change — after the destination was already drawn and revealed — and named
+     * a mechanism it could not yet prove: the capture draws the scene into a
+     * render target whose sample count, colour space and depth-stencil format
+     * differ from the canvas's, and all three are in three's pipeline cache key
+     * (`three.webgpu.js:85825-85854`), so every pipeline it touches is built a
+     * second time.
+     *
+     * A duration alone cannot tell that apart from a slow readback. The
+     * pipeline count can, and it is the number this exists to produce.
+     *
+     * `captureSceneStill` rather than `captureSceneStillAtNativeResolution`
+     * because the thing being measured is what a WORLD CHANGE pays, and that is
+     * the capped one `WorldTransition` calls.
+     */
+    const measureStillCaptureCost = async () => {
+      const sceneContainer = renderer.domElement.parentElement;
+      const before = readGraphicsResidency(renderer);
+      const startedAt = performance.now();
+      const still = await captureSceneStill(sceneContainer);
+      const captureMilliseconds = performance.now() - startedAt;
+      const after = readGraphicsResidency(renderer);
+      return {
+        captureMilliseconds: Math.round(captureMilliseconds),
+        capturedAPicture: still !== null,
+        capturedFromRenderTarget: sceneStillSource() !== null,
+        before,
+        after,
+        change: graphicsResidencyChange(before, after)
+      };
+    };
+
     const harness = {
       backend,
       redrawAtCurrentTime,
       captureSceneStillAsPngDataUrl,
+      measureStillCaptureCost,
+      /**
+       * What the renderer is holding right now. Read at call time rather than
+       * closed over, so a spec can difference two moments of its own choosing —
+       * a world's mount against its teardown, say, which is the leak question
+       * Phase 2 has to answer.
+       */
+      readGraphicsResidency: () => readGraphicsResidency(renderer),
       measureSustainedFrames,
       requestedRenderer: request.renderer,
       pinnedSeconds: request.pinnedSeconds,
       stepCount: PINNED_CLOCK_STEP_COUNT,
       advanceToPinnedTime,
+      /**
+       * How the node pipeline warm-up ended, or null while it is still running.
+       *
+       * §26 Phase 13. `first-mount-cost.spec.ts` polls this before advancing the
+       * clock, because the two numbers it reports would otherwise be taken
+       * across a boundary that moved: with the warm-up in flight the frames are
+       * held, so "sixty pinned frames" would start measuring a wait rather than
+       * a render. Reads the module record at CALL time rather than closing over
+       * a value, so a harness registered before the warm-up settled still
+       * answers with the settled one.
+       */
+      readPipelineWarmUp: () => lastNodePipelineWarmUp(),
       readSceneState
     };
     (window as unknown as { __parityHarness?: typeof harness }).__parityHarness = harness;
 
     return () => {
-      // Only this instance's own registration, and that guard is load-bearing:
-      // `UniverseCanvas` remounts the whole <Canvas> when `canvasRemountKey`
-      // changes, which it does the moment the fixture's scene arrives. React
+      // Only this instance's own registration. The guard was written for a
+      // canvas that remounted the moment the fixture's scene arrived — React
       // tears the old tree down before the new one mounts, so an unguarded
-      // delete lets a dying bridge remove the live bridge's registration.
+      // delete let a dying bridge remove the live bridge's registration.
+      //
+      // The host no longer remounts for a scene (`sceneInstanceKey` in
+      // `UniverseCanvas`), so this bridge now outlives every fixture on the
+      // page. The guard stays: a device-loss recovery still rebuilds the host,
+      // and a cleanup that deletes somebody else's registration is wrong
+      // whether or not anything currently reaches it.
       const registered = (window as unknown as { __parityHarness?: unknown }).__parityHarness;
       if (registered === harness) {
         delete (window as unknown as { __parityHarness?: unknown }).__parityHarness;

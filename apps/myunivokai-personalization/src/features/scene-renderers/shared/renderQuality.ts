@@ -110,6 +110,163 @@ export const ADAPTIVE_SAMPLE_WINDOW_SECONDS = 1;
 export const ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING = 2;
 
 /**
+ * A frame at least this long is a STALL, not a fill-rate reading, and the
+ * controller does not learn from it.
+ *
+ * Fill rate makes every frame slow by about the same amount: the slowest case
+ * this file has a measurement for, the forest at 2560x1440 on a 4060, ran at 11
+ * fps, which is 91 ms a frame, every frame. A pipeline compile makes ONE frame
+ * enormous and leaves the rest fast. Measured 2026-12-04 on a direct forest open
+ * at devicePixelRatio 2, production build, real GPU: 226 shader programs
+ * queued in the first three seconds, then single gaps of 4.2 s, 9.7 s and 12.5 s
+ * between frames while the GPU process compiled them, and between the gaps
+ * frames at 12 ms.
+ *
+ * The warm-up above was written for exactly this and does not cover it, for two
+ * reasons the measurement exposed. It counts SECONDS, so one 10-second stall
+ * frame completes a 2.5-second warm-up by itself. And the forest's compile runs
+ * well past "scene ready" plus 2.5 s, so the windows after it averaged a frame
+ * rate that was mostly one gap. The controller read that as a slow GPU and gave
+ * up resolution it never takes back: the same run ended at 1800x1125 on a
+ * display that renders this forest at 2880x1800 above 90 fps once it has
+ * compiled.
+ *
+ * So a stall is judged against the frames around it, not against a fixed length
+ * alone: a frame is a stall when it is at least this long AND at least
+ * `ADAPTIVE_STALL_TO_TYPICAL_FRAME_RATIO` times the last ordinary frame. A
+ * device so fill-rate bound that EVERY frame takes a quarter of a second has no
+ * ordinary frame to be four times longer than, and the controller still gives
+ * it resolution back — which is the case the controller exists for. A fixed
+ * threshold alone was written first and would have switched the safety net off
+ * for exactly that device.
+ */
+export const ADAPTIVE_STALL_FRAME_SECONDS = 0.25;
+export const ADAPTIVE_STALL_TO_TYPICAL_FRAME_RATIO = 4;
+
+/** What the adaptive controller carries from one frame to the next. */
+export type AdaptiveSamplingState = {
+  /** The ratio being measured. Null until the first warm-up completes. */
+  pixelRatio: number | null;
+  frames: number;
+  elapsedSeconds: number;
+  warmUpSeconds: number;
+  slowWindows: number;
+  /** The last frame that was not a stall. Null before the first frame. */
+  typicalFrameSeconds: number | null;
+};
+
+export function initialAdaptiveSamplingState(): AdaptiveSamplingState {
+  return {
+    pixelRatio: null,
+    frames: 0,
+    elapsedSeconds: 0,
+    warmUpSeconds: 0,
+    slowWindows: 0,
+    typicalFrameSeconds: null
+  };
+}
+
+/**
+ * Whether one frame is a stall, given the last ordinary frame. The very first
+ * frame has nothing to compare with and counts as a stall if it is long — the
+ * first frame of a scene is where a compile is most likely — and its length
+ * becomes the reference, so a device that is uniformly slow is judged a stall
+ * once and then never again.
+ */
+export function isAdaptiveStallFrame(deltaSeconds: number, typicalFrameSeconds: number | null): boolean {
+  if (deltaSeconds < ADAPTIVE_STALL_FRAME_SECONDS) {
+    return false;
+  }
+  return typicalFrameSeconds === null || deltaSeconds >= typicalFrameSeconds * ADAPTIVE_STALL_TO_TYPICAL_FRAME_RATIO;
+}
+
+/**
+ * One frame of the adaptive controller, as a pure step. Returns the state to
+ * carry forward and, only when the policy decides to give resolution back, the
+ * ratio to render at.
+ *
+ * `rendererPixelRatio` is read when the warm-up completes, not at mount. That is
+ * defensive rather than a fix for an observed ordering: in fiber 9.7 the Canvas
+ * applies its dpr prop synchronously in `configure` before it renders its
+ * children, so a freshly mounted controller already sees the new world's ratio.
+ * Reading it at the end of the warm-up costs nothing and stays correct if the
+ * ratio is ever applied by a later re-render instead.
+ */
+export function advanceAdaptiveSampling(
+  rawState: AdaptiveSamplingState,
+  deltaSeconds: number,
+  rendererPixelRatio: number
+): { state: AdaptiveSamplingState; nextPixelRatio: number | null } {
+  const isStallFrame = isAdaptiveStallFrame(deltaSeconds, rawState.typicalFrameSeconds);
+  // An ordinary frame becomes the reference and a stall leaves it alone. The one
+  // exception is a stall with no reference yet: it seeds one, CAPPED at the stall
+  // length, so a first frame that is itself a 9.7-second compile does not make a
+  // 12-second gap after it look ordinary. The cap is what bounds the blind spot:
+  // a device whose every frame is longer than four times it (under 1 fps) is
+  // never measured, and that is a device this app cannot serve at any ratio.
+  let typicalFrameSeconds = rawState.typicalFrameSeconds;
+  if (!isStallFrame) {
+    typicalFrameSeconds = deltaSeconds;
+  } else if (typicalFrameSeconds === null) {
+    typicalFrameSeconds = Math.min(deltaSeconds, ADAPTIVE_STALL_FRAME_SECONDS);
+  }
+  const state: AdaptiveSamplingState = { ...rawState, typicalFrameSeconds };
+
+  if (state.warmUpSeconds < ADAPTIVE_WARM_UP_SECONDS) {
+    // A stall starts the warm-up over rather than paying into it: what the
+    // warm-up waits for is the scene to stop compiling, and a stall is proof it
+    // has not.
+    const warmUpSeconds = isStallFrame ? 0 : state.warmUpSeconds + deltaSeconds;
+    const warmedUp = warmUpSeconds >= ADAPTIVE_WARM_UP_SECONDS;
+    return {
+      state: {
+        ...state,
+        warmUpSeconds,
+        pixelRatio: warmedUp && state.pixelRatio === null ? rendererPixelRatio : state.pixelRatio
+      },
+      nextPixelRatio: null
+    };
+  }
+
+  if (isStallFrame) {
+    // The window this frame lands in measures a compile, not the GPU, and so do
+    // the slow windows already counted towards acting. Both are thrown away and
+    // the warm-up re-armed.
+    return {
+      state: { ...state, frames: 0, elapsedSeconds: 0, warmUpSeconds: 0, slowWindows: 0 },
+      nextPixelRatio: null
+    };
+  }
+
+  const frames = state.frames + 1;
+  const elapsedSeconds = state.elapsedSeconds + deltaSeconds;
+  if (elapsedSeconds < ADAPTIVE_SAMPLE_WINDOW_SECONDS) {
+    return { state: { ...state, frames, elapsedSeconds }, nextPixelRatio: null };
+  }
+
+  const measuredPixelRatio = state.pixelRatio ?? rendererPixelRatio;
+  const framesPerSecond = frames / elapsedSeconds;
+  const candidatePixelRatio = adaptiveDevicePixelRatio(measuredPixelRatio, framesPerSecond);
+  const windowReset = { ...state, pixelRatio: measuredPixelRatio, frames: 0, elapsedSeconds: 0 };
+  if (candidatePixelRatio === measuredPixelRatio) {
+    return { state: { ...windowReset, slowWindows: 0 }, nextPixelRatio: null };
+  }
+  // Two in a row, not one. A single slow window is a texture decode or a
+  // collection, and giving up resolution for one is permanent — measured
+  // walking a 219 fps universe down four steps on load-time readings alone.
+  const slowWindows = state.slowWindows + 1;
+  if (slowWindows < ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING) {
+    return { state: { ...windowReset, slowWindows }, nextPixelRatio: null };
+  }
+  // Re-arm the warm-up: reallocating every render target makes the next frame
+  // slow on its own, and measuring that would chase the change it just made.
+  return {
+    state: { ...windowReset, pixelRatio: candidatePixelRatio, slowWindows: 0, warmUpSeconds: 0 },
+    nextPixelRatio: candidatePixelRatio
+  };
+}
+
+/**
  * Never softer than this, whatever the frame rate. Below about here the scene
  * stops being the thing the product is selling, and a beautiful world at 40 fps
  * beats a smeared one at 60.

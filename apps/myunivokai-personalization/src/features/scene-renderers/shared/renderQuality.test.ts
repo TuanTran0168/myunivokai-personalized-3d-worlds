@@ -3,11 +3,156 @@ import {
   ADAPTIVE_MINIMUM_PIXEL_RATIO,
   ADAPTIVE_PIXEL_RATIO_STEP,
   ADAPTIVE_TARGET_FRAMES_PER_SECOND,
+  ADAPTIVE_SAMPLE_WINDOW_SECONDS,
+  ADAPTIVE_STALL_FRAME_SECONDS,
+  ADAPTIVE_WARM_UP_SECONDS,
   COMPOSER_MULTISAMPLING_STANDARD,
   adaptiveDevicePixelRatio,
+  advanceAdaptiveSampling,
   composerMultisamplingFor,
-  shouldComputeAmbientOcclusionAtHalfResolution
+  initialAdaptiveSamplingState,
+  shouldComputeAmbientOcclusionAtHalfResolution,
+  type AdaptiveSamplingState
 } from "./renderQuality";
+
+const DISPLAY_PIXEL_RATIO = 2;
+const FAST_FRAME_SECONDS = 1 / 120;
+const FILL_RATE_BOUND_FRAME_SECONDS = 1 / 20;
+const COMPILE_STALL_SECONDS = 9.7;
+const SECOND_COMPILE_STALL_SECONDS = 12.5;
+const UNIFORMLY_SLOW_FRAME_SECONDS = 0.3;
+const REDUCED_PIXEL_RATIO = 1.5;
+/** The gaps between frames measured on a direct forest open, 2026-12-04. */
+const MEASURED_COMPILE_GAPS_SECONDS = [4.2, COMPILE_STALL_SECONDS, SECOND_COMPILE_STALL_SECONDS, 1.7, 2.1];
+const FAST_RUN_BETWEEN_GAPS_SECONDS = 0.3;
+
+/** Feeds `frameCount` frames of one duration and collects every ratio the controller asked for. */
+function runFrames(
+  state: AdaptiveSamplingState,
+  frameSeconds: number,
+  frameCount: number,
+  rendererPixelRatio = DISPLAY_PIXEL_RATIO
+): { state: AdaptiveSamplingState; requestedPixelRatios: number[] } {
+  let current = state;
+  const requestedPixelRatios: number[] = [];
+  for (let frameIndex = 0; frameIndex < frameCount; frameIndex += 1) {
+    const step = advanceAdaptiveSampling(current, frameSeconds, rendererPixelRatio);
+    current = step.state;
+    if (step.nextPixelRatio !== null) {
+      requestedPixelRatios.push(step.nextPixelRatio);
+    }
+  }
+  return { state: current, requestedPixelRatios };
+}
+
+function framesSpanning(seconds: number, frameSeconds: number) {
+  return Math.ceil(seconds / frameSeconds) + 1;
+}
+
+describe("advanceAdaptiveSampling", () => {
+  it("leaves a scene that holds its frame rate at the display's ratio", () => {
+    const { requestedPixelRatios } = runFrames(initialAdaptiveSamplingState(), FAST_FRAME_SECONDS, 2000);
+    expect(requestedPixelRatios).toEqual([]);
+  });
+
+  it("still gives resolution back to a scene that is genuinely fill-rate bound", () => {
+    const { requestedPixelRatios } = runFrames(
+      initialAdaptiveSamplingState(),
+      FILL_RATE_BOUND_FRAME_SECONDS,
+      framesSpanning(ADAPTIVE_WARM_UP_SECONDS + 3 * ADAPTIVE_SAMPLE_WINDOW_SECONDS, FILL_RATE_BOUND_FRAME_SECONDS)
+    );
+    expect(requestedPixelRatios.length).toBeGreaterThan(0);
+    expect(requestedPixelRatios[0]).toBeLessThan(DISPLAY_PIXEL_RATIO);
+  });
+
+  it("still gives resolution back to a device whose EVERY frame is longer than the stall length", () => {
+    // Uniformly slow is fill rate, not a compile: there is no ordinary frame for
+    // these to be four times longer than. A fixed threshold alone left this
+    // device at the top of its range forever.
+    const { requestedPixelRatios } = runFrames(
+      initialAdaptiveSamplingState(),
+      UNIFORMLY_SLOW_FRAME_SECONDS,
+      framesSpanning(ADAPTIVE_WARM_UP_SECONDS + 3 * ADAPTIVE_SAMPLE_WINDOW_SECONDS, UNIFORMLY_SLOW_FRAME_SECONDS)
+    );
+    expect(requestedPixelRatios.length).toBeGreaterThan(0);
+  });
+
+  it("does not let one stall frame complete the warm-up", () => {
+    const { state } = runFrames(initialAdaptiveSamplingState(), COMPILE_STALL_SECONDS, 1);
+    expect(state.warmUpSeconds).toBe(0);
+    expect(state.pixelRatio).toBeNull();
+  });
+
+  it("still treats a second long gap as a stall when the very first frame was one", () => {
+    const afterFirst = runFrames(initialAdaptiveSamplingState(), COMPILE_STALL_SECONDS, 1);
+    const afterSecond = runFrames(afterFirst.state, SECOND_COMPILE_STALL_SECONDS, 1);
+    expect(afterSecond.state.warmUpSeconds).toBe(0);
+    expect(afterSecond.state.pixelRatio).toBeNull();
+  });
+
+  it("gives nothing back across a compile: short runs of fast frames between multi-second gaps", () => {
+    // The direct forest open as measured, after the warm-up has completed:
+    // fractions of a second of 120 fps frames between gaps of seconds.
+    const warmedUp = runFrames(
+      initialAdaptiveSamplingState(),
+      FAST_FRAME_SECONDS,
+      framesSpanning(ADAPTIVE_WARM_UP_SECONDS, FAST_FRAME_SECONDS)
+    );
+    expect(warmedUp.state.pixelRatio).toBe(DISPLAY_PIXEL_RATIO);
+
+    let state = warmedUp.state;
+    const requested: number[] = [];
+    let patternFrames = 0;
+    let patternSeconds = 0;
+    for (const stall of MEASURED_COMPILE_GAPS_SECONDS) {
+      const fastFrameCount = Math.round(FAST_RUN_BETWEEN_GAPS_SECONDS / FAST_FRAME_SECONDS);
+      const fast = runFrames(state, FAST_FRAME_SECONDS, fastFrameCount);
+      const stalled = runFrames(fast.state, stall, 1);
+      requested.push(...fast.requestedPixelRatios, ...stalled.requestedPixelRatios);
+      state = stalled.state;
+      patternFrames += fastFrameCount + 1;
+      patternSeconds += fastFrameCount * FAST_FRAME_SECONDS + stall;
+    }
+    // The control: averaged the way a window averages it, this pattern is far
+    // below the target — a controller without the stall rule would act on it.
+    expect(adaptiveDevicePixelRatio(DISPLAY_PIXEL_RATIO, patternFrames / patternSeconds)).toBeLessThan(
+      DISPLAY_PIXEL_RATIO
+    );
+    expect(requested).toEqual([]);
+  });
+
+  it("throws away the slow windows already counted when a stall arrives", () => {
+    const warmedUp = runFrames(
+      initialAdaptiveSamplingState(),
+      FILL_RATE_BOUND_FRAME_SECONDS,
+      framesSpanning(ADAPTIVE_WARM_UP_SECONDS + ADAPTIVE_SAMPLE_WINDOW_SECONDS, FILL_RATE_BOUND_FRAME_SECONDS)
+    );
+    expect(warmedUp.state.slowWindows).toBe(1);
+    const afterStall = runFrames(warmedUp.state, ADAPTIVE_STALL_FRAME_SECONDS, 1);
+    expect(afterStall.state.slowWindows).toBe(0);
+    expect(afterStall.state.warmUpSeconds).toBe(0);
+    expect(afterStall.requestedPixelRatios).toEqual([]);
+  });
+
+  it("reads the renderer's ratio when the warm-up completes, not when the controller is created", () => {
+    // The renderer holds a reduced ratio for the first half of the warm-up and
+    // the display's own ratio from then on. Seeding at creation would keep the
+    // reduced one.
+    const halfWarmUp = runFrames(
+      initialAdaptiveSamplingState(),
+      FAST_FRAME_SECONDS,
+      Math.floor(ADAPTIVE_WARM_UP_SECONDS / 2 / FAST_FRAME_SECONDS),
+      REDUCED_PIXEL_RATIO
+    );
+    const { state } = runFrames(
+      halfWarmUp.state,
+      FAST_FRAME_SECONDS,
+      framesSpanning(ADAPTIVE_WARM_UP_SECONDS / 2, FAST_FRAME_SECONDS),
+      DISPLAY_PIXEL_RATIO
+    );
+    expect(state.pixelRatio).toBe(DISPLAY_PIXEL_RATIO);
+  });
+});
 
 describe("composerMultisamplingFor", () => {
   it("buys the most anti-aliasing on the displays that need it", () => {

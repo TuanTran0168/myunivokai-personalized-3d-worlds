@@ -605,9 +605,9 @@ things. Neither is a steady-state frame rate: the harness draws with
 `frameloop="never"` precisely so that it never measures one, and every page is a
 cold shader cache.
 
-### The asynchronous pipeline path exists on both backends, nothing asks for it, and asking broke the forest
+### The asynchronous pipeline path was asked for again, and the second ask worked on three families of four
 
-§26 Phase 13, built 2026-09-17 and **reverted 2026-09-18**. The correction above still stands — the
+§26 Phase 13, built 2026-09-17, **reverted 2026-09-18**, and **rebuilt 2026-09-20** for every family but the forest. The correction above still stands — the
 sentence "a backend with no async pipeline API to use" was wrong. three's WebGL backend holds
 `KHR_parallel_shader_compile` (`three.webgpu.js:71353`) and both backends branch on one array:
 
@@ -631,10 +631,74 @@ The likely mechanism is that `compileAsync` advances the node frame — `nodeFra
 `nodeFrame.update()` — and the node post chain's film grain is a function of `time`. That explains
 the direction and not the magnitude, so the debts were not re-recorded against it.
 
-**What this leaves.** A measured first-mount saving of roughly 45% on three fixtures of four, which
-the app cannot currently take, and a known reason why. Anyone re-introducing it needs the pixel
-delta explained first, and needs to run `scene-parity.spec.ts` rather than only
-`first-mount-cost.spec.ts` — which is exactly how this got to `staging` in the first place.
+**THE PIXEL DELTA WAS EXPLAINED ON 2026-09-20, AND THE WARM-UP IS BACK FOR THREE FAMILIES.**
+
+The named mechanism was right and is now proven. `Renderer.compileAsync` preserves its render tree
+with care — `renderId`, the render context, the object function, the compilation promises, all
+restored (`three.webgpu.js:60206-60213`) — and does not preserve the clock. Between saving and
+restoring it calls `nodeFrame.update()`, which is `frameId++`, `deltaTime` from `performance.now()`,
+`lastTime = now`, `time += deltaTime`. The node chain's film grain is
+`screenUV.mul( float( 1 ).add( time ) )`, so a warm-up re-rolls every grain sample.
+
+`compileWithoutAdvancingTheNodeClock` puts `frameId`, `renderId`, `time` and `deltaTime` back, and
+sets `lastTime` to NOW rather than to its old value — restoring the old one would charge the whole
+warm-up to the first real frame's delta, which is the same displacement arriving one frame later.
+
+| comparison | no warm-up | warm-up, clock advancing | warm-up, clock restored |
+| --- | --- | --- | --- |
+| universe · WebGPU against forceWebGL | 0.25 | **0.88** | **0.24** |
+| ocean-shallow · WebGPU against forceWebGL | 0.31 | — | 0.31 |
+| ocean-surface · WebGPU against forceWebGL | 0.02 | — | 0.02 |
+| **forest · WebGPU against forceWebGL** | **4.12** | — | **4.98** |
+
+**THE FOREST IS EXCLUDED, AND ON 2026-09-20 THE REASON CHANGED FROM PIXELS TO COST.**
+
+The reason first recorded here was a second, unexplained effect: with the warm-up the forest's two
+node backends read 4.98 of 255 against a tolerance of 4.532. **Part of that was the instrument.**
+`scene-parity` drove its sixty pinned frames without waiting for the warm-up to settle, while
+`nodePipelineWarmUp.ts`'s own header says the canvas holds its frames "rather than racing it" — a
+rule the harness, which owns the frames under `frameloop="never"`, was never made to follow. On the
+WebGPU backend, where pipeline creation is the asynchronous thing the warm-up exists to use, whether
+a given object's pipeline exists when it is first drawn then depends on timing. With the wait added
+(`readPipelineWarmUp`, the same one `first-mount-cost` already used) the forest reads 4.60 rather
+than 4.98.
+
+**But what settles it is not about pixels at all.** Giving the forest a warm-up and measuring the
+first mount again:
+
+| forest, with the warm-up | |
+| --- | --- |
+| node · WebGL2, blocked | 10524 ms -> **22485 ms**, warm-up TIMED OUT at 10008 ms |
+| node · WebGPU, to first frame | ~900 ms -> **7089 ms** |
+
+A warm-up that does not finish inside its own ceiling is not work skipped: the frames then build
+every pipeline again, the old way, and the tab pays for both. Twice the freeze, on the family that
+already had the worst one. So the forest keeps the synchronous path
+(`warmsUpNodePipelines` in `UniverseCanvas`) and its price is now known rather than guessed — the
+answer for that family is fewer pipelines, not earlier ones. See "The forest's first frame is cheap
+and its next sixty are not" below.
+
+What the other three are worth, blocked main-thread time, measured 2026-09-20:
+
+| fixture | renderer | without | with | change |
+| --- | --- | --- | --- | --- |
+| universe | node · WebGL2 | 2731 ms | **1661 ms** | −39% |
+| universe | node · WebGPU | 982 ms | **657 ms** | −33% |
+| ocean, underwater | node · WebGL2 | 4866 ms | **2740 ms** | −44% |
+| ocean, underwater | node · WebGPU | 850 ms | **665 ms** | −22% |
+| ocean, above water | node · WebGL2 | 302 ms | 216 ms | −28% |
+| classic `WebGLRenderer` | every fixture | — | — | unchanged, no warm-up mounted |
+
+**It is not free in wall clock, and the trade is deliberate.** The warm-up itself takes 1.9 to 2.5
+seconds, and the canvas holds its frames until it settles — the universe's fallback goes from 832 ms
+to 1578 ms before its first registration. The scene arrives later and the main thread is free while
+it does, instead of arriving sooner and freezing the tab. For a page whose whole complaint was
+"loads extremely laggy and freezes", that is the right way round.
+
+**The route through `PassNode.compileAsync` is gone rather than fixed.** It ran before
+`PassNode.setup()` had given the pass's target its half-float type, the WebGL2 backend reused those
+pipelines, and the forest drew nothing at all. One route, for every family that gets a warm-up,
+through `renderer.compileAsync( scene, camera )`.
 
 ### The node path's equivalent of a chunk patch is a subclass, not a node assignment
 
@@ -729,6 +793,397 @@ most obvious remaining difference and not the only possible one. What it does
 settle is the question underneath: a fully ported scene reaches a third of a
 unit of 255 between backends, so whatever the other two families' residuals are
 made of, it is not the node path being unable to reproduce a frame.
+
+### Four point layers were invisible on the node renderer, and no fixture could see them
+
+§26 Phases 6-8 ported every point layer that had hand-written GLSL — the stars,
+the nebula clouds, the ocean motes, the ocean drifters — and each became a
+`Sprite`, because **WebGPU has no point size at all**. Four layers that used
+three's stock `PointsMaterial` were left behind: the fireflies, the forest's
+snow dust, the snowfall, and the whole zodiac.
+
+They fail twice over, and fixing only the first would have left them broken:
+
+1. **A point is one pixel.** There is no `gl_PointSize` equivalent, so
+   `PointsMaterial.size` reaches nothing.
+2. **The map is sampled at (0,0) on every fragment.** `PointsNodeMaterial`
+   resolves a map through `uv()`, and a `Points` built from positions alone has
+   no `uv`. `AttributeNode.generate` does not fail on that — it warns once and
+   returns `builder.generateConst( nodeType )`, a zero vector
+   (`three.webgpu.js:12123`). The corner of `softCircleTexture` is its radial
+   gradient's outermost stop, `rgba(255,255,255,0)`, so the sampled alpha is
+   zero everywhere. The three transparent layers multiply to nothing; the
+   constellation layer carries `alphaTest` and is discarded outright.
+
+**Nothing in this repository could have caught it, and that is the part worth
+keeping.** The committed fixtures set `fireflyCount`, `snowDustCount` and
+`snowflakeCountDesktop` to **zero**, so three of the four layers appear in no
+screenshot this suite takes; the fourth, the zodiac, is always mounted and is
+small and dim against a lit scene. The only trace was twelve
+`THREE.AttributeNode: Vertex attribute "uv" not found on geometry.` lines per
+page load, in a console nothing was reading. `gl-driver-errors.spec.ts` now
+asserts that channel is silent, which is the guard that generalises: any future
+layer that samples an attribute it does not have fails a test rather than a
+frame.
+
+Measured on the universe fixture, node renderer, before against after the port:
+**3.87% of pixels differ at a mean of 0.17 of 255** — many faint dots arriving,
+which is what a zodiac is. The forest fixture, whose particle counts are zero,
+moved 0.01%, which is the control.
+
+`SoftCirclePoints` carries both implementations, the same split
+`SizedStarPoints` and `NebulaCloudPoints` already use.
+
+### drei bakes the space environment with the wrong build's cube target
+
+`<Environment frames={1}>` builds its cube with
+`new WebGLCubeRenderTarget(resolution)` from the CLASSIC three build
+(`core/Environment.js:110`). The node renderer has its own class for that,
+`CubeRenderTarget`, and handing it the other one fails every face:
+
+```txt
+GL_INVALID_OPERATION: glFramebufferTexture2D: Invalid or unsupported texture target.
+```
+
+Six of them, one per cube face, on every universe world, on the WebGL2 backend.
+`gl-driver-errors.spec.ts` had been reporting them since `every-visitor` put
+that backend in front of visitors — a third pre-existing failure nobody had
+attributed. Removing `<SpaceEnvironment />` took the count from 6 to 0, which is
+what identified it.
+
+A failed bake does not throw and does not stop the frame. It leaves the
+environment map empty, so the solar system loses the specular response the
+component exists to provide, silently, for those visitors. `SpaceEnvironment`
+now builds the portal itself and picks the cube target class from the renderer;
+everything else — the virtual scene, the Lightformers, the `CubeCamera`, the
+single bake — is what drei was doing, and `CubeCamera` needs no branch because
+both builds re-export the same class from `three.core.js`.
+
+### Nothing disposed the node renderer, and fiber's teardown cannot
+
+`unmountComponentAtNode` is the whole of what React Three Fiber does when a
+`<Canvas>` goes away, and the whole of what it does to the renderer is three
+optional calls (`@react-three/fiber@9.7.0`):
+
+```js
+state.gl?.renderLists?.dispose?.()
+state.gl?.forceContextLoss?.()
+if (state.gl?.xr) state.xr.disconnect()
+```
+
+**`WebGPURenderer` has none of those three properties**, so all three are no-ops
+and `renderer.dispose()` — the only thing that reaches `device.destroy()` — was
+never called by anybody. On the classic renderer the same code works, because
+`forceContextLoss()` exists there, which is why this was invisible until
+`every-visitor`.
+
+This app remounts its canvas per world AND per form edit, so the count climbs
+with use. Measured against a production build by wrapping
+`GPUAdapter.requestDevice()` and `GPUDevice.destroy()` and driving the reported
+sequence — open the create form, switch to forest, edit two fields, switch to
+ocean, back to universe, edit again:
+
+| | devices requested | devices destroyed |
+| --- | --- | --- |
+| before | 11 | **0** |
+| after | 9 | **8** |
+
+Eight of nine, and the ninth is the renderer on screen. `NodeRendererRelease`
+is what calls it; it schedules the disposal and then asks whether the document
+still holds the canvas, because a React remount runs the same cleanup and must
+not take the device the next mount is about to use.
+
+**A guard that had never decided anything became live with it.**
+`isUnexpectedDeviceLoss` exists so an ordinary teardown does not read as a
+driver failure — and until disposal existed, no `GPUDevice.lost` promise had
+ever resolved, so it had never run. It now runs on every world change.
+
+### Two renderers were being built on one canvas, and only one of them was sized
+
+Fiber's `<Canvas>` calls `root.configure({...})` from a layout effect with **no
+dependency array**, so it runs after every render. `configure()` is `async` and
+decides whether to build a renderer with `if (!state.gl)`, reading a state
+snapshot captured BEFORE its `await`. Any re-render while the renderer is still
+being built therefore races a second `configure()` past that check.
+
+The window here is not small: a dynamic import of a second copy of three, an
+adapter request and `init()`. **A production build loses this race on an
+ordinary re-render** — it was found through StrictMode's double-mount, which
+makes it certain, but it is not a development-only fault.
+
+Both renderers then call `context.configure()` on the same canvas, and only the
+one whose `state.setSize` moved fiber's store is ever given a size. The other
+keeps the `CanvasTarget` defaults of 300x150 it read off a fresh `<canvas>`, and
+every frame it submits is rejected whole:
+
+```txt
+GPUValidationError: The depth stencil attachment [TextureView of Texture
+"depthBuffer"] size (width: 300, height: 150) does not match the size of the
+other attachments' base plane (width: 3200, height: 1662).
+```
+
+**1124 of them in one six-step pass over the create form** — 554 depth
+mismatches, 562 invalid command buffers following from those, 9 mismatched
+resolve targets. None of it throws, so every screenshot in the visual suite
+still passed. Memoising the build per canvas ELEMENT is the fix, and the element
+is the right key because it is what the two configures share and what a real
+remount changes.
+
+### A world change built two renderers, and the second one told the transition the first was ready
+
+The create page defers the FAMILY the canvas draws (`renderedWorldFamily`)
+behind the one the form shows, so the destination is not mounted into the
+departure animation — `worldChangeStages.ts` explains at length why nothing may
+run on the main thread while a scene mounts. That deferral was half the job.
+
+Picking a family also RESETS THE WORLD STYLE, the style is part of
+`previewSeedFromInputs`, the seed is part of the `<Canvas>` key, and the preview
+payload is debounced by 300 ms. So a third of a second after the click — in the
+middle of the departure — the debounce landed with a payload the deferred family
+did not cover, the key changed, and React tore down and rebuilt **the world
+being carried off the screen**.
+
+A phase trace of one forest switch, production build, real GPU, canvases in the
+document against milliseconds after the click:
+
+```txt
+canvases=0@447  canvases=1@513     the style's debounce
+canvases=0@810  canvases=1@871     the real commit, at onDeparted
+```
+
+Both, on every family, in every build. **This is not StrictMode** — it was
+confirmed against a production build precisely because it looks like it.
+
+**The discarded mount was worse than waste.** `onSceneReady` fires once per
+canvas and the page holds ONE boolean for it, so the rebuild of the OUTGOING
+world reported the DESTINATION ready. `WorldTransition` documents that exact
+state: *"if it starts true the hold ends after its floor and the arrival unfolds
+a world that has not drawn itself."* Which is the reported symptom word for
+word — the animation plays and then the scene freezes, because the destination
+is mounting AFTER the arrival instead of under the loader that exists to cover
+it.
+
+The fix holds the canvas's payload for exactly as long as its family is already
+held (`useValueHeldWhile`, keyed on `worldFamily !== renderedWorldFamily` so
+there is no second flag to leave switched on), and clears readiness whenever the
+preview scene changes so that the next stray remount is harmless rather than the
+next bug. Measured either side, production, real GPU:
+
+| change to | click to animation finished | main thread blocked |
+| --- | --- | --- |
+| forest, cold | 8288 ms -> **6174 ms** | 1215 -> 1055 ms |
+| forest, already visited | 8212 ms -> **5074 ms** | 1053 -> 744 ms |
+| universe | 4396 -> 5057 ms | **841 -> 145 ms** |
+| ocean | 2422 -> 2453 ms | **251 -> 141 ms** |
+
+`world-change-cost.spec.ts` asserts the COUNT rather than any of those
+durations: one world change, one canvas given a renderer. The numbers move with
+the machine and the count does not.
+
+### The forest's first frame is cheap and its next sixty are not, and that is where the freeze lives
+
+Measured on the real GPU, production, `first-mount-cost.spec.ts`:
+
+| forest-world | to first frame | sixty pinned frames | main thread blocked |
+| --- | --- | --- | --- |
+| `WebGLRenderer` | 310 ms | 3551 ms | 3550 ms |
+| node · WebGL2 | 338 ms | 10262 ms | 10262 ms |
+| node · WebGPU | **473 ms** | **8171 ms** | **815 ms** |
+
+The WebGPU column is the shape worth reading twice. The scene is drawing within
+half a second and blocks the main thread for under a second all told — and the
+first sixty frames still take eight seconds of WALL CLOCK. Nothing is blocked;
+the frames are waiting on the driver creating pipelines as each object is first
+drawn. `SceneReadySignal` fires on frame one, so the reveal happens, the arrival
+animation plays, and THEN the scene crawls. On the create page the same effect
+shows as a single 1.7-second frame after the transition finishes.
+
+**The warm-up is not the answer here, and that is measured rather than argued.**
+Giving the forest `compileAsync` made it worse on both node backends:
+
+| forest, with the warm-up | |
+| --- | --- |
+| node · WebGL2, blocked | 10524 ms -> **22485 ms**, warm-up TIMED OUT at 10008 ms |
+| node · WebGPU, to first frame | ~900 ms -> **7089 ms** |
+
+A warm-up that does not finish inside its ceiling is not work skipped: the
+frames then build every pipeline again, the old way, and the tab pays twice. See
+`warmsUpNodePipelines` in `UniverseCanvas`.
+
+**Where the cache that would fix it actually lives: the `GPUDevice`.** Dawn
+caches compiled pipelines per device, this app destroys the device on every
+canvas remount, and that is why the SECOND switch to a family costs the same as
+the first. three.js supports sharing one device across renderers —
+`WebGPUBackend.init` takes `parameters.device`, and `dispose()` destroys the
+device only when it created it (`three.webgpu.js:86615`). **It is still the
+wrong trade today**: `Renderer.dispose()` frees its maps with
+`DataMap.dispose()`, which assigns a fresh `WeakMap` and destroys no GPU texture
+or buffer at all, so a shared device would trade a stall for unbounded GPU
+memory. Anyone picking this up needs explicit per-renderer resource teardown
+first, and a way to measure GPU memory to prove it.
+
+### The water surface was spending thirty-four thousand sines a frame on a phase that never changes
+
+A CPU profile across one world change put
+`applyGerstnerSurfaceDisplacement` at **739 ms of self time** — more than five
+times the next application function, and the largest single cost in the forest.
+
+A full-size surface is 22 rings of 97 vertices plus a centre, 2135 vertices, and
+the loop evaluated eight Gerstner waves over every one of them on every frame,
+for the lake and for each pond. 34,160 sines and cosines per surface per frame.
+
+Every one of them was avoidable, and the reason is in the phase:
+
+```txt
+phase = (directionX * restX + directionY * restY) * k  -  elapsed * speed * k
+        \___________________ rest phase ____________/     \__ time phase __/
+```
+
+The rest phase depends only on the vertex's UNDISPLACED position, which never
+changes for the life of the mesh. So `sin` and `cos` of it are computed once at
+build time, and the frame turns the angle-difference identity with eight sines
+and eight cosines TOTAL. Same arithmetic, not an approximation:
+`scene-parity` reads the forest at **4.12 of 255, the recorded number to the
+digit**, after the change.
+
+The tables are `Float64Array` on purpose — at single precision the stored sine
+carries ~1e-7 into a position the renderer keeps as float32, which is a couple
+of units in the last place and an argument waiting to happen.
+
+The same profile showed `radiusFactorAt` and its closure at 296 ms between them,
+asked the same question 22 times per angle — once per ring — while building the
+grid. Hoisting it out of the ring loop is bit-identical, because a `Float64Array`
+stores a double exactly.
+
+**What it was worth**, `sustained-load.spec.ts` on the forest fixture, the same
+machine in the same session with only these two changes between the runs —
+milliseconds per settled frame, p50:
+
+| forest-world | before | after |
+| --- | --- | --- |
+| `WebGLRenderer` | 7.10 ms | 7.30 ms |
+| node · WebGL2 | **1.00 ms** | **0.50 ms** |
+| node · WebGPU | **1.00 ms** | **0.60 ms** |
+
+The classic renderer does not move because its frame is 7 ms of
+`EffectComposer` and half a millisecond disappears inside that. The node legs
+halve.
+
+One thing this run exposed and did not cause: **`forest-world · node · WebGL2`
+reports `2 calls, 2 triangles` for its last frame in `sustained-load`, before
+and after.** Its 0.50 ms is therefore not readable as the cost of drawing a
+forest, and the same leg draws the scene correctly in `scene-parity`. Something
+about that fixture on that backend under that harness is not rendering the
+scene; it predates this branch and has its own question to answer.
+
+### A component that merely uses a cached texture must not dispose it
+
+`<Environment files={url} />` resolves through drei's `useEnvironment`, which is
+`useLoader` — a process-wide cache — and then disposes the result on unmount
+(`core/Environment.js:80`). So unmounting one forest disposes the texture every
+later forest is handed straight back out of that cache.
+
+On the node renderer that is not a cache miss, it is a corrupted frame.
+`PMREMNode` keeps its prefiltered map in a cache keyed per renderer and
+registers a dispose listener on the SOURCE texture, so one cached HDRI across
+several renderers means one listener each — and disposing it disposes the PMREM
+of the renderer currently drawing:
+
+```txt
+GPUValidationError: Destroyed texture [Texture "PMREM.cubeUv"] used in a submit.
+```
+
+React's ordering is what closes the trap rather than saving it: drei's disposal
+is a passive cleanup, while the arriving scene builds its PMREM in the render
+loop, so the new listener is registered first and the old mount's cleanup fires
+straight through it. `SharedHdriEnvironment` resolves the texture with the same
+cache and passes it as `map`, which routes drei to the branch that disposes
+nothing.
+
+**What "nothing leaks by leaving it alone" rests on, and it changed on
+2026-09-21.** This paragraph used to end *"the GPU copy belongs to the renderer,
+and the renderer is now disposed in full when its canvas goes"* — which was true
+while the `<Canvas>` was rebuilt for every world, and stopped being true the
+moment it was not (`sceneInstanceKey` in `UniverseCanvas`). The prefiltered map
+now survives every world change for the life of the page.
+
+That is a bounded cache, not a leak, and the bound is countable: `PMREMNode`
+keys its cache per renderer per source texture, one renderer exists, and
+`HDRI_FILES_BY_KEY` in `forestModels.ts` names **three** `.hdr` files — the only ones in the app.
+So the ceiling is three prefilters of a 1k source, and it is a ceiling the app
+wants to be at: the prefilter is the expensive part of an environment, and a
+visitor returning to a forest they have already seen gets it back for nothing.
+
+What would make it a leak is a source texture whose identity varies per world —
+a generated environment, or an HDRI chosen by seed from an unbounded set. Adding
+one means giving it a lifetime, not leaving this rule alone.
+
+### Disposing a geometry whose object is still in the scene is unrecoverable
+
+On the node renderer, and this is not a style rule — it is what
+`Renderer._renderObjectDirect` does (`three.webgpu.js:62871-62912`):
+
+```js
+const needsRefresh = this._nodes.needsRefresh( renderObject );
+
+if ( needsRefresh ) {
+  this._nodes.updateBefore( renderObject );
+  this._geometries.updateForRender( renderObject );   // the ONLY re-upload path
+  this._nodes.updateForRender( renderObject );
+  this._bindings.updateForRender( renderObject );
+}
+
+this._pipelines.updateForRender( renderObject );
+
+if ( this._pipelines.isReady( renderObject ) ) {
+  this.backend.draw( renderObject, this.info );        // NOT gated
+}
+```
+
+**The re-upload is gated on `needsRefresh`; the draw is not.** `needsRefresh` is
+a `NodeMaterialObserver` asking whether this object's material, geometry or
+transform values have changed since the last frame, so for a settled object on a
+settled scene it is **false on most frames**.
+
+So `geometry.dispose()` on an object that is still in the scene destroys its GPU
+buffers (`Attributes.delete` → `backend.destroyAttribute` → `buffer.destroy()`)
+and nothing ever puts them back. The next draw reads
+`this.get( index ).buffer` out of a DataMap entry that no longer exists and
+hands `undefined` to the driver:
+
+```txt
+Uncaught TypeError: Failed to execute 'setIndexBuffer' on 'GPURenderPassEncoder':
+parameter 1 is not of type 'GPUBuffer'.
+    at WebGPUBackend._draw
+    at WebGPURenderer._renderScene
+    at update   ← fiber's own render loop
+```
+
+An exception there stops the animation frame, so the canvas keeps presenting the
+last frame it managed and the page looks rendered while answering nothing.
+
+**Why this was invisible until 2026-09-21.** The `<Canvas>` was rebuilt for every
+world, the `GPUDevice` destroyed with it and every buffer re-uploaded from
+scratch — so a geometry disposed while still mounted healed itself at the next
+click. A graphics host that outlives the world does not heal
+(`sceneInstanceKey` in `UniverseCanvas`), and `graphicsRenderFailure.ts` now
+rebuilds the host when a frame is refused, which is a floor rather than a cure.
+
+**What it means for cleanup code.** A React effect cleanup is NOT by itself
+evidence that the object has left the scene:
+
+- On a real unmount it is. Fiber removes the object during the mutation phase,
+  which runs before passive cleanups, so `object.parent` is already `null`.
+- **Under StrictMode in development it is not.** React double-invokes effects —
+  cleanup, then mount again — WITHOUT unmounting the host tree, so every
+  `<primitive>` is still in the scene and still being drawn while the cleanup
+  disposes what it owns.
+- Nor is it when an effect's dependencies changed but the component stayed
+  mounted.
+
+So a cleanup that frees GPU memory has to establish that its objects are gone,
+not assume it. `nodeRendererOwnership.ts` already takes this shape one level up —
+it releases a renderer only once `canvas.isConnected` is false.
 
 ### Camera focus (NASA-Eyes style)
 

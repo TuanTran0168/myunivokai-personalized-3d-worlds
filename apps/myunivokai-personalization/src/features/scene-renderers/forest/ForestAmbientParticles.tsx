@@ -1,24 +1,22 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   AdditiveBlending,
-  BufferGeometry,
   Color,
   DoubleSide,
-  Float32BufferAttribute,
   InstancedMesh,
   Matrix4,
   MeshBasicMaterial,
+  NormalBlending,
   PlaneGeometry,
-  PointsMaterial,
   Quaternion,
   Vector3
 } from "three";
 import type { ForestAmbientParticlesConfig, ForestSeasonConfig, ForestTerrainConfig } from "@/lib/types";
 import { randomFromSeed } from "@/lib/scene";
-import { getSoftCircleTexture } from "@/features/scene-renderers/shared/softCircleTexture";
+import { SoftCirclePoints } from "@/features/scene-renderers/shared/SoftCirclePoints";
 import { blendedFoliageColors, clearingRadiusFromTerrain, treelineRadiusFromTerrain } from "./forestMath";
 
 const MOBILE_VIEWPORT_MAXIMUM_WIDTH = 768;
@@ -50,6 +48,21 @@ const FIREFLY_ALTITUDE_MINIMUM = 0.4;
 const FIREFLY_ALTITUDE_RANGE = 2.0;
 const FIREFLY_PULSE_FREQUENCY = 1.6;
 const FIREFLY_DRIFT_SPEED = 0.25;
+/**
+ * The wander. Two frequencies rather than one so a firefly traces a slow
+ * Lissajous rather than a circle, and a per-particle phase offset on the
+ * vertical axis so the two never lock.
+ */
+const FIREFLY_HORIZONTAL_WANDER_FREQUENCY = 0.9;
+const FIREFLY_VERTICAL_WANDER_FREQUENCY = 0.7;
+const FIREFLY_VERTICAL_PHASE_OFFSET_RATIO = 1.3;
+const FIREFLY_VERTICAL_DRIFT_RATIO = 0.6;
+/** The glow swings between these two, which is `base ± amplitude`. */
+const FIREFLY_PULSE_BASE_OPACITY = 0.55;
+const FIREFLY_PULSE_AMPLITUDE = 0.45;
+/** What the layer holds at when it does not pulse — snow dust and pollen. */
+const STEADY_GLOW_OPACITY = 0.9;
+const POSITION_COMPONENTS_PER_PARTICLE = 3;
 
 const SNOW_DUST_COLOR = "#E8F0F8";
 const SNOW_DUST_POINT_SIZE = 0.1;
@@ -133,6 +146,20 @@ function DrifterLayer({
     }
     return { instancedMesh: mesh, drifterStates: states };
   }, [areaRadius, fallSpeedMinimum, fallSpeedRange, particleColors, particleCount, particleHeight, particleWidth, seed]);
+  /**
+   * Frees what this component built, once nothing is drawing it. An
+   * `InstancedMesh` also owns its instance matrix and colour buffers, so the
+   * mesh is disposed alongside the geometry and material it was given. Same
+   * shape as `AsteroidBelt.tsx:233`.
+   */
+  useEffect(() => {
+    return () => {
+      instancedMesh.geometry.dispose();
+      (instancedMesh.material as { dispose: () => void }).dispose();
+      instancedMesh.dispose();
+    };
+  }, [instancedMesh]);
+
 
   useFrame((_, deltaTimeSeconds) => {
     elapsedSecondsRef.current += deltaTimeSeconds;
@@ -185,68 +212,79 @@ function GlowPointsLayer({
   behavior
 }: GlowPointsLayerProps) {
   const elapsedSecondsRef = useRef(0);
+  // Read every frame by `SoftCirclePoints` rather than passed as a value: the
+  // pulse below moves it sixty times a second, and a prop would re-render.
+  const glowOpacityRef = useRef(STEADY_GLOW_OPACITY);
 
-  const { geometry, material, wanderPhases } = useMemo(() => {
+  const { positions, wanderPhases } = useMemo(() => {
     const nextRandomValue = randomFromSeed(seed);
-    const positions = new Float32Array(particleCount * 3);
+    const scatteredPositions = new Float32Array(particleCount * POSITION_COMPONENTS_PER_PARTICLE);
     const phases = new Float32Array(particleCount);
     for (let particleIndex = 0; particleIndex < particleCount; particleIndex += 1) {
       const angle = nextRandomValue() * Math.PI * 2;
       const radius = Math.sqrt(nextRandomValue()) * areaRadius;
-      positions[particleIndex * 3] = Math.cos(angle) * radius;
-      positions[particleIndex * 3 + 1] = altitudeMinimum + nextRandomValue() * altitudeRange;
-      positions[particleIndex * 3 + 2] = Math.sin(angle) * radius;
+      const positionOffset = particleIndex * POSITION_COMPONENTS_PER_PARTICLE;
+      scatteredPositions[positionOffset] = Math.cos(angle) * radius;
+      scatteredPositions[positionOffset + 1] = altitudeMinimum + nextRandomValue() * altitudeRange;
+      scatteredPositions[positionOffset + 2] = Math.sin(angle) * radius;
       phases[particleIndex] = nextRandomValue() * Math.PI * 2;
     }
-    const bufferGeometry = new BufferGeometry();
-    bufferGeometry.setAttribute("position", new Float32BufferAttribute(positions, 3));
-    const pointsMaterial = new PointsMaterial({
-      color: new Color(color),
-      size: pointSize,
-      transparent: true,
-      opacity: 0.9,
-      map: getSoftCircleTexture() ?? undefined,
-      blending: behavior === "firefly" ? AdditiveBlending : undefined,
-      depthWrite: false,
-      sizeAttenuation: true
-    });
-    return { geometry: bufferGeometry, material: pointsMaterial, wanderPhases: phases };
-  }, [altitudeMinimum, altitudeRange, areaRadius, behavior, color, particleCount, pointSize, seed]);
+    return { positions: scatteredPositions, wanderPhases: phases };
+  }, [altitudeMinimum, altitudeRange, areaRadius, particleCount, seed]);
 
+  // Straight into the array both renderers read. It used to go through
+  // `BufferAttribute.setX/getX`, which is the same numbers with a method call
+  // per component — and the node path's attribute is an instanced one, so
+  // there is no single attribute object both paths could share anyway.
   useFrame((_, deltaTimeSeconds) => {
     elapsedSecondsRef.current += deltaTimeSeconds;
     const elapsedSeconds = elapsedSecondsRef.current;
-    const positionAttribute = geometry.getAttribute("position");
     for (let particleIndex = 0; particleIndex < particleCount; particleIndex += 1) {
       const wanderPhase = wanderPhases[particleIndex];
+      const positionOffset = particleIndex * POSITION_COMPONENTS_PER_PARTICLE;
       if (behavior === "firefly") {
-        positionAttribute.setX(
-          particleIndex,
-          positionAttribute.getX(particleIndex) +
-            Math.sin(elapsedSeconds * 0.9 + wanderPhase) * FIREFLY_DRIFT_SPEED * deltaTimeSeconds
-        );
-        positionAttribute.setY(
-          particleIndex,
-          positionAttribute.getY(particleIndex) +
-            Math.cos(elapsedSeconds * 0.7 + wanderPhase * 1.3) * FIREFLY_DRIFT_SPEED * 0.6 * deltaTimeSeconds
-        );
+        positions[positionOffset] +=
+          Math.sin(elapsedSeconds * FIREFLY_HORIZONTAL_WANDER_FREQUENCY + wanderPhase) *
+          FIREFLY_DRIFT_SPEED *
+          deltaTimeSeconds;
+        positions[positionOffset + 1] +=
+          Math.cos(
+            elapsedSeconds * FIREFLY_VERTICAL_WANDER_FREQUENCY + wanderPhase * FIREFLY_VERTICAL_PHASE_OFFSET_RATIO
+          ) *
+          FIREFLY_DRIFT_SPEED *
+          FIREFLY_VERTICAL_DRIFT_RATIO *
+          deltaTimeSeconds;
       } else {
-        let particleY = positionAttribute.getY(particleIndex) - SNOW_DUST_FALL_SPEED * deltaTimeSeconds;
+        let particleY = positions[positionOffset + 1] - SNOW_DUST_FALL_SPEED * deltaTimeSeconds;
         if (particleY < 0) {
           particleY += SNOW_DUST_CEILING;
         }
-        positionAttribute.setY(particleIndex, particleY);
+        positions[positionOffset + 1] = particleY;
       }
     }
-    positionAttribute.needsUpdate = true;
     if (behavior === "firefly") {
       // A shared slow pulse; per-firefly phase differences come from the
       // wander motion, which is enough to break simultaneity visually.
-      material.opacity = 0.55 + 0.45 * Math.sin(elapsedSeconds * FIREFLY_PULSE_FREQUENCY);
+      glowOpacityRef.current =
+        FIREFLY_PULSE_BASE_OPACITY + FIREFLY_PULSE_AMPLITUDE * Math.sin(elapsedSeconds * FIREFLY_PULSE_FREQUENCY);
     }
   });
 
-  return <points geometry={geometry} material={material} />;
+  return (
+    <SoftCirclePoints
+      positions={positions}
+      color={color}
+      pointSize={pointSize}
+      opacity={glowOpacityRef}
+      // NormalBlending explicitly, where this used to pass `undefined` for
+      // everything that is not a firefly. three answers that with
+      // `THREE.Material: parameter 'blending' has value of undefined.` on every
+      // construction and then applies the same default — a warning earned for
+      // nothing, ten times per page load.
+      blending={behavior === "firefly" ? AdditiveBlending : NormalBlending}
+      animated
+    />
+  );
 }
 
 /**

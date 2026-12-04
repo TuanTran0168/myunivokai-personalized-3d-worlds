@@ -352,7 +352,7 @@ export function forcesWebGLBackend(choice: RendererChoice): boolean {
 }
 
 /**
- * A suffix for `canvasRemountKey`, so that changing the choice remounts.
+ * A suffix for `graphicsHostKey`, so that changing the choice remounts.
  *
  * The renderer is created by the `gl` factory, which React calls once per
  * `<Canvas>`. Nothing about a renderer can change without a new canvas, so the
@@ -381,6 +381,14 @@ export function rendererRemountSuffix(decision: RendererDecision): string {
  * device on dispose — which this app does on every canvas remount, and there is
  * one of those per world. Treating that as a failure would remount the canvas
  * onto the fallback the first time a visitor toggled an interest chip.
+ *
+ * **THIS GUARD ONLY BECAME LIVE ON 2026-09-20.** Until `NodeRendererRelease`
+ * shipped, nothing in the app ever called `renderer.dispose()` — fiber's
+ * teardown reaches for three `WebGLRenderer` properties the node renderer does
+ * not have — so no `lost` promise had ever resolved and this check had never
+ * decided anything. It now runs on every world change, and getting it wrong
+ * would push every visitor onto the classic renderer permanently after their
+ * first edit. See `nodeRendererOwnership.ts`.
  */
 export const GRAPHICS_DEVICE_LOST_REASON_DESTROYED = "destroyed";
 

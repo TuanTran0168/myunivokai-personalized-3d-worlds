@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import { useGLTF } from "@react-three/drei";
 import { Color, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
@@ -122,8 +122,13 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
 
   const nodeModules = useNodeMaterialModules();
 
-  const variantsBySpecies = useMemo(() => {
+  const speciesModels = useMemo(() => {
     const variantsMap = new Map<string, InstancedModelVariant[]>();
+    // EVERY variant this build created, including the ones the guard below
+    // declines to keep. They own cloned and merged geometry either way, and a
+    // list that only held the ones that got used would leak exactly the
+    // duplicates the guard exists to drop.
+    const builtVariants: InstancedModelVariant[] = [];
     let modelCursor = 0;
     speciesKeys.forEach((speciesKey, speciesIndex) => {
       const definitions = modelDefinitionsBySpecies[speciesIndex];
@@ -142,12 +147,26 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
           );
         }
       }
+      builtVariants.push(...speciesVariants);
       if (!variantsMap.has(speciesKey) && speciesVariants.length > 0) {
         variantsMap.set(speciesKey, speciesVariants);
       }
     });
-    return variantsMap;
+    return { variantsBySpecies: variantsMap, builtVariants };
   }, [loadedModels, modelDefinitionsBySpecies, nodeModules, speciesKeys]);
+  /**
+   * Frees the cloned and merged geometry, and the foliage materials this build
+   * minted, once nothing is drawing them. The GLB's own geometry and materials
+   * belong to drei's cache and are deliberately left alone — see
+   * `InstancedModelVariant.dispose` and `UniverseCanvas.tsx:569-577`.
+   */
+  useEffect(() => {
+    return () => {
+      for (const variant of speciesModels.builtVariants) {
+        variant.dispose();
+      }
+    };
+  }, [speciesModels]);
 
   const renderBuckets = useMemo<RenderBucket[]>(() => {
     const desktopCount = trees?.countDesktop ?? 180;
@@ -186,7 +205,7 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
       }
 
       const speciesKey = speciesKeyForRoll(speciesRoll, trees);
-      const speciesVariants = variantsBySpecies.get(speciesKey);
+      const speciesVariants = speciesModels.variantsBySpecies.get(speciesKey);
       if (!speciesVariants || speciesVariants.length === 0) {
         continue;
       }
@@ -220,7 +239,7 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
     const buckets: RenderBucket[] = [];
     for (const [bucketKey, instances] of instancesByBucket) {
       const [speciesKey, variantIndexText] = bucketKey.split("#");
-      const variant = variantsBySpecies.get(speciesKey)?.[Number(variantIndexText)];
+      const variant = speciesModels.variantsBySpecies.get(speciesKey)?.[Number(variantIndexText)];
       if (!variant) {
         continue;
       }
@@ -247,7 +266,17 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
       buckets.push({ variant, instances, instancedMeshes });
     }
     return buckets;
-  }, [clearingRadius, pathLateralDistanceSampler, season, terrainHeightSampler, treelineRadius, trees, variantsBySpecies]);
+  }, [clearingRadius, pathLateralDistanceSampler, season, speciesModels, terrainHeightSampler, treelineRadius, trees]);
+  /** The instance matrix and colour buffers belong to these meshes. */
+  useEffect(() => {
+    return () => {
+      for (const bucket of renderBuckets) {
+        for (const instancedMesh of bucket.instancedMeshes) {
+          instancedMesh.dispose();
+        }
+      }
+    };
+  }, [renderBuckets]);
 
   // Wind: the whole tree pivots around its base (foot at origin after
   // normalization), leaning along the wind with a per-tree phased gust wave.

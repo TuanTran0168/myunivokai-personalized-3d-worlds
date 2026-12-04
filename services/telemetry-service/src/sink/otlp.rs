@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use myunivokai_contracts::{
     HttpRollupEnvelope, TelemetryOverviewQueryData, TelemetryOverviewResponseData,
     TelemetryRouteListQueryData, TelemetryRouteListResponseData, TelemetrySinkDescriptor,
-    TELEMETRY_HISTOGRAM_BUCKET_COUNT, TELEMETRY_HISTOGRAM_UPPER_BOUNDS_MS, TELEMETRY_SINK_OTLP,
+    TELEMETRY_HISTOGRAM_UPPER_BOUNDS_MS, TELEMETRY_SINK_OTLP,
 };
 use opentelemetry::metrics::{Counter, MeterProvider};
 use opentelemetry::KeyValue;
@@ -193,13 +193,11 @@ impl TelemetrySink for OtlpSink {
                 .add(as_counter_value(bucket.request_count), &dimensions);
             self.http_duration_sum_ms
                 .add(as_counter_value(bucket.duration_sum_ms), &dimensions);
-            for index in 0..TELEMETRY_HISTOGRAM_BUCKET_COUNT {
+            for (index, bucket_count) in bucket.histogram.iter().enumerate() {
                 let mut bucket_dimensions = dimensions.to_vec();
                 bucket_dimensions.push(KeyValue::new("le", bucket_label(index)));
-                self.http_duration_bucket.add(
-                    as_counter_value(bucket.histogram[index]),
-                    &bucket_dimensions,
-                );
+                self.http_duration_bucket
+                    .add(as_counter_value(*bucket_count), &bucket_dimensions);
             }
             for (error_code, count) in &bucket.error_codes {
                 let mut error_dimensions = dimensions.to_vec();
@@ -220,13 +218,11 @@ impl TelemetrySink for OtlpSink {
                 .add(as_counter_value(bucket.duration_sum_ms), &dimensions);
             self.backend_errors
                 .add(as_counter_value(bucket.error_count), &dimensions);
-            for index in 0..TELEMETRY_HISTOGRAM_BUCKET_COUNT {
+            for (index, bucket_count) in bucket.histogram.iter().enumerate() {
                 let mut bucket_dimensions = dimensions.to_vec();
                 bucket_dimensions.push(KeyValue::new("le", bucket_label(index)));
-                self.backend_duration_bucket.add(
-                    as_counter_value(bucket.histogram[index]),
-                    &bucket_dimensions,
-                );
+                self.backend_duration_bucket
+                    .add(as_counter_value(*bucket_count), &bucket_dimensions);
             }
         }
 
@@ -285,6 +281,7 @@ impl TelemetrySink for OtlpSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myunivokai_contracts::TELEMETRY_HISTOGRAM_BUCKET_COUNT;
 
     // The le labels have to describe the same edges the contract does, or a
     // quantile computed in Grafana answers a different question than the one
