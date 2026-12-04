@@ -11,6 +11,7 @@ import {
   registerSceneStillSource,
   stillBytesHoldAPicture,
   toTopDownImageBytes,
+  useComposedFrameChainPending,
   useComposedFrameDrawer,
   type SceneStillPicture
 } from "./sceneStillCapture";
@@ -87,6 +88,7 @@ export function SceneStillBridge() {
   const scene = useThree((state) => state.scene);
   const camera = useThree((state) => state.camera);
   const composedFrameDrawer = useComposedFrameDrawer();
+  const composedFrameChainPending = useComposedFrameChainPending();
 
   useEffect(() => {
     const nodeModules = loadedNodeMaterialModules();
@@ -122,6 +124,14 @@ export function SceneStillBridge() {
     let captureTarget: InstanceType<typeof RenderTarget> | null = null;
 
     async function captureOneFrame(): Promise<SceneStillPicture | null> {
+      // A chain that is still being built has drawn nothing on screen, and the
+      // direct render below would compile every program of the scene for a
+      // render-target state the chain never uses — the cost
+      // `ComposedFrameChainPendingContext` exists to avoid. Every caller already
+      // treats null as "cut rather than warp" or "export failed".
+      if (composedFrameChainPending.current) {
+        return null;
+      }
       nodeRenderer.getDrawingBufferSize(drawingBufferSize);
       const pixelWidth = Math.max(1, Math.round(drawingBufferSize.x));
       const pixelHeight = Math.max(1, Math.round(drawingBufferSize.y));
@@ -212,7 +222,7 @@ export function SceneStillBridge() {
       captureTarget?.dispose();
       captureTarget = null;
     };
-  }, [camera, composedFrameDrawer, renderer, scene]);
+  }, [camera, composedFrameChainPending, composedFrameDrawer, renderer, scene]);
 
   return null;
 }

@@ -1,13 +1,13 @@
 "use client";
 
 import { useFrame, useThree } from "@react-three/fiber";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 // Type-only, so nothing from `three/webgpu` reaches the bundle: TypeScript
 // erases these, and the runtime import below stays the dynamic one.
 import type { Node, Renderer } from "three/webgpu";
 import type { ScenePostFXConfig } from "@/lib/types";
 import type { PostProcessingProfile } from "./deviceQualityTier";
-import { useComposedFrameDrawer } from "./sceneStillCapture";
+import { useComposedFrameChainPending, useComposedFrameDrawer } from "./sceneStillCapture";
 import {
   BLOOM_LUMINANCE_SMOOTHING,
   BLOOM_LUMINANCE_THRESHOLD,
@@ -78,13 +78,39 @@ import { shouldComputeAmbientOcclusionAtHalfResolution } from "./renderQuality";
 /**
  * Any `useFrame` priority above zero turns off fiber's automatic render:
  * `if (!state.internal.priority && state.gl.render) state.gl.render(...)`
- * (@react-three/fiber 9.7.0). That is how this chain takes the frame over, and
- * it is also why the priority is ZERO until the pipeline exists — a positive
- * priority with nothing rendering yet would show a black canvas for as long as
- * the dynamic import takes.
+ * (@react-three/fiber 9.7.0). That is how this chain takes the frame over.
+ *
+ * **It takes the frame over from the first commit, before the pipeline exists.**
+ * The priority used to be ZERO until then, so that fiber drew the scene directly
+ * while the dynamic imports resolved, on the grounds that a positive priority
+ * with nothing rendering would show a black canvas. It bought a picture nobody
+ * sees and a compile everybody pays for: those direct frames build every
+ * program of the scene for a render-target state the chain never uses — 58 of
+ * the 226 programs a direct forest open compiles, measured. The black canvas is
+ * no longer shown either: the scene does not report ready while the chain is
+ * pending (`ComposedFrameChainPendingContext`), and `UniverseCanvas` keeps the
+ * canvas at zero opacity under its veil until it does.
+ *
+ * ZERO remains for one case: the chain's build failed. Then fiber draws the
+ * scene directly, un-composed, which is what every frame of this family looked
+ * like before the chain could be built at all — a degraded picture rather than a
+ * veil that never lifts.
  */
 const NODE_PIPELINE_RENDER_PRIORITY = 1;
 const FIBER_AUTOMATIC_RENDER_PRIORITY = 0;
+
+/**
+ * How long the chain may take to build before the scene stops waiting for it
+ * and draws un-composed, as if the build had failed.
+ *
+ * Readiness waits on the chain (see NODE_PIPELINE_RENDER_PRIORITY), and the
+ * build awaits network chunks that nothing else bounds: a stalled fetch neither
+ * resolves nor rejects until webpack's own chunk timeout, two minutes, with the
+ * veil up the whole time. Ten seconds is past `WORLD_CHANGE_MAXIMUM_HOLD_MILLISECONDS`
+ * and far past any build measured here. A build that completes after the
+ * ceiling is still used: the chain takes the frame back the moment it exists.
+ */
+const NODE_POST_CHAIN_BUILD_CEILING_MILLISECONDS = 10_000;
 
 /** GTAO computed at half resolution, matching what N8AO's `halfRes` asks for. */
 const AMBIENT_OCCLUSION_HALF_RESOLUTION_SCALE = 0.5;
@@ -260,7 +286,21 @@ export function NodePostEffects({
   const camera = useThree((state) => state.camera);
   const pixelRatio = useThree((state) => state.gl.getPixelRatio());
   const composedFrameDrawer = useComposedFrameDrawer();
+  const composedFrameChainPending = useComposedFrameChainPending();
   const [pipeline, setPipeline] = useState<NodeRenderPipeline | null>(null);
+  const [hasChainBuildFailed, setHasChainBuildFailed] = useState(false);
+  const isChainPending = pipeline === null && !hasChainBuildFailed;
+
+  // A LAYOUT effect, not a passive one: it must be set in the commit that mounts
+  // this chain, because fiber's frame loop is not React's scheduler and can run
+  // a frame before passive effects flush — and that frame is the one
+  // `SceneReadySignal` would report ready from.
+  useLayoutEffect(() => {
+    composedFrameChainPending.current = isChainPending;
+    return () => {
+      composedFrameChainPending.current = false;
+    };
+  }, [composedFrameChainPending, isChainPending]);
 
   const bloomIntensity = postFX?.bloomIntensity ?? DEFAULT_BLOOM_INTENSITY;
   const grade = resolveSceneGrade(postFX?.grade, theme);
@@ -557,13 +597,39 @@ export function NodePostEffects({
         builtPipeline.dispose?.();
         return;
       }
+      // A build that succeeds after one that failed (or ran out of time) takes
+      // the frame back: the failure flag is what returns the priority to zero,
+      // and left set it would have fiber draw an un-composed frame over every
+      // composed one.
+      setHasChainBuildFailed(false);
       setPipeline(builtPipeline);
     };
 
-    void build();
+    // A build that throws — a chunk that fails to load is the realistic case —
+    // must not leave the scene pending forever: see FIBER_AUTOMATIC_RENDER_PRIORITY.
+    let buildCeilingTimer: ReturnType<typeof setTimeout> | undefined;
+    const buildCeiling = new Promise<never>((_, reject) => {
+      buildCeilingTimer = setTimeout(
+        () => reject(new Error("The node post chain did not build within its ceiling")),
+        NODE_POST_CHAIN_BUILD_CEILING_MILLISECONDS
+      );
+    });
+    Promise.race([build(), buildCeiling])
+      .catch(() => {
+        if (cancelled) {
+          return;
+        }
+        // The build may have got as far as handing the curve to the chain.
+        // Fiber's direct frames need it back on the renderer, or they draw with
+        // no tone curve at all — the clipped look this file's header warns of.
+        renderer.toneMapping = rendererToneMappingBeforeMount;
+        setHasChainBuildFailed(true);
+      })
+      .finally(() => clearTimeout(buildCeilingTimer));
 
     return () => {
       cancelled = true;
+      clearTimeout(buildCeilingTimer);
       builtPipeline?.dispose?.();
       // After the pipeline, because disposing a target the composite quad is
       // still pointing at is the one ordering that could hand the driver a
@@ -594,9 +660,11 @@ export function NodePostEffects({
     wantsVignette
   ]);
 
+  // Nothing is drawn while the pipeline is pending; fiber draws only if the
+  // build failed. See the header of NODE_PIPELINE_RENDER_PRIORITY.
   useFrame(() => {
     pipeline?.render();
-  }, pipeline ? NODE_PIPELINE_RENDER_PRIORITY : FIBER_AUTOMATIC_RENDER_PRIORITY);
+  }, hasChainBuildFailed ? FIBER_AUTOMATIC_RENDER_PRIORITY : NODE_PIPELINE_RENDER_PRIORITY);
 
   // THE SAME CALL, OFFERED TO THE STILL CAPTURE. A still has to be the picture
   // the visitor is looking at, and on this path that picture is eight passes

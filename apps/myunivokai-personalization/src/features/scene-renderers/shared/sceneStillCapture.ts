@@ -228,3 +228,30 @@ export const ComposedFrameDrawerContext = createContext<ComposedFrameDrawer>({ c
 export function useComposedFrameDrawer(): ComposedFrameDrawer {
   return useContext(ComposedFrameDrawerContext);
 }
+
+/**
+ * WHETHER A POST CHAIN IS MOUNTED AND NOT YET BUILT.
+ *
+ * True from the commit that mounts `NodePostEffects` until its pipeline exists
+ * (or its build fails), and false for a family that mounts no chain. While it is
+ * true the canvas draws NOTHING and the scene does not report ready.
+ *
+ * Both halves are about one cost. A frame drawn before the chain exists goes
+ * through `renderer.render( scene, camera )` and builds every program of the
+ * scene a second time, for a render-target state the chain never uses
+ * (`[4,srgb-linear,rgba16float,depth24plus]` against the chain's
+ * `[4,,rgba16float,depth24plus]`). Measured on a direct forest open: 58 of the
+ * 226 distinct programs were that variant, compiled synchronously and never
+ * drawn with again. Readiness waits so that the veil, the transition's hold and
+ * the arrival capture all see the chain's frame rather than that one.
+ *
+ * A ref rather than state, read inside the frame loop: the answer changes inside
+ * a commit and has to be visible to the very next frame.
+ */
+export type ComposedFrameChainPending = { current: boolean };
+
+export const ComposedFrameChainPendingContext = createContext<ComposedFrameChainPending>({ current: false });
+
+export function useComposedFrameChainPending(): ComposedFrameChainPending {
+  return useContext(ComposedFrameChainPendingContext);
+}

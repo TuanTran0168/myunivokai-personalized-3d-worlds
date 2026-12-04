@@ -39,16 +39,18 @@ import {
   type ClientRenderGraphicsBackend
 } from "@/features/scene-renderers/shared/reportClientRender";
 import {
-  ADAPTIVE_SAMPLE_WINDOW_SECONDS,
-  ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING,
-  ADAPTIVE_WARM_UP_SECONDS,
-  adaptiveDevicePixelRatio,
-  composerMultisamplingFor
+  advanceAdaptiveSampling,
+  composerMultisamplingFor,
+  initialAdaptiveSamplingState
 } from "@/features/scene-renderers/shared/renderQuality";
 import { PostEffects } from "@/features/scene-renderers/shared/PostEffects";
 import { NodePostEffects } from "@/features/scene-renderers/shared/NodePostEffects";
 import { SceneStillBridge } from "@/features/scene-renderers/shared/SceneStillBridge";
-import { ComposedFrameDrawerContext } from "@/features/scene-renderers/shared/sceneStillCapture";
+import {
+  ComposedFrameChainPendingContext,
+  ComposedFrameDrawerContext,
+  useComposedFrameChainPending
+} from "@/features/scene-renderers/shared/sceneStillCapture";
 import { rendererToneMappingForFamily } from "@/features/scene-renderers/shared/sceneToneMapping";
 import { loadNodeMaterialModules } from "@/features/scene-renderers/shared/nodeMaterials";
 import { harnessIsEnabled, parityHarnessRequest } from "@/features/scene-renderers/shared/parityHarness";
@@ -182,61 +184,46 @@ function disableShaderErrorCheckingInProduction(state: RootState) {
  * and that was measured too. The monitor reports a FACTOR that saturates: once
  * it has fully declined it stops firing `onChange`, so a scene needing three
  * steps got one and settled at 36 fps having been told it was finished.
+ *
+ * # It reports the ratio UPWARDS instead of calling `setDpr`
+ *
+ * Fiber re-applies the `<Canvas>` `dpr` prop on every render of the canvas
+ * (`events-*.esm.js:15823`: `if (dpr && state.viewport.dpr !==
+ * calculateDpr(dpr)) state.setDpr(dpr)`), and with a range for a prop that
+ * resolves to the display's own ratio. So any re-render of this component's
+ * parent silently undid an adjustment while this controller went on believing
+ * its own number. Measured on a direct forest open at devicePixelRatio 2: the
+ * canvas went 2520x1575, 2160x1350, 2880x1800, 1800x1125 inside one minute,
+ * every change reallocating every render target, one of them a 2.1-second
+ * hitch in the middle of an orbit. The ratio now lives in the parent's state and
+ * reaches fiber AS the prop, so a re-render applies the same number again.
+ *
+ * Seeded from what the renderer is ACTUALLY rendering at, never from the
+ * canvas's ceiling. Seeding it from the ceiling was measured and was worse than
+ * doing nothing: the range tops out at 3, a display at 2 starts there, and the
+ * first "step down" from the ceiling computed 2.75 — RAISING the ratio on a
+ * scene that was already too slow, taking a 30 fps forest to 19. When that
+ * reading is taken is `advanceAdaptiveSampling`'s concern.
  */
-function AdaptiveResolution({ isSceneReady }: { isSceneReady: boolean }) {
-  const setDpr = useThree((state) => state.setDpr);
+function AdaptiveResolution({
+  isSceneReady,
+  onPixelRatioChange
+}: {
+  isSceneReady: boolean;
+  onPixelRatioChange: (pixelRatio: number) => void;
+}) {
   const renderer = useThree((state) => state.gl);
-  // Seeded from what the renderer is ACTUALLY rendering at, never from the
-  // canvas's ceiling. Seeding it from the ceiling was measured and was worse
-  // than doing nothing: the range tops out at 3, a display at 2 starts there,
-  // and the first "step down" from the ceiling computed 2.75 — RAISING the
-  // ratio on a scene that was already too slow, taking a 30 fps forest to 19.
-  const samplingReference = useRef({
-    pixelRatio: renderer.getPixelRatio(),
-    frames: 0,
-    elapsedSeconds: 0,
-    warmUpSeconds: 0,
-    slowWindows: 0
-  });
+  const samplingReference = useRef(initialAdaptiveSamplingState());
 
   useFrame((_, deltaSeconds) => {
-    // Named 'sampling', not 'window': shadowing the global inside a hot frame
-    // callback is exactly the kind of thing that reads fine and then bites.
-    const sampling = samplingReference.current;
     if (!isSceneReady) {
       return;
     }
-    if (sampling.warmUpSeconds < ADAPTIVE_WARM_UP_SECONDS) {
-      sampling.warmUpSeconds += deltaSeconds;
-      return;
+    const step = advanceAdaptiveSampling(samplingReference.current, deltaSeconds, renderer.getPixelRatio());
+    samplingReference.current = step.state;
+    if (step.nextPixelRatio !== null) {
+      onPixelRatioChange(step.nextPixelRatio);
     }
-    sampling.frames += 1;
-    sampling.elapsedSeconds += deltaSeconds;
-    if (sampling.elapsedSeconds < ADAPTIVE_SAMPLE_WINDOW_SECONDS) {
-      return;
-    }
-    const framesPerSecond = sampling.frames / sampling.elapsedSeconds;
-    sampling.frames = 0;
-    sampling.elapsedSeconds = 0;
-
-    const nextPixelRatio = adaptiveDevicePixelRatio(sampling.pixelRatio, framesPerSecond);
-    if (nextPixelRatio === sampling.pixelRatio) {
-      sampling.slowWindows = 0;
-      return;
-    }
-    // Two in a row, not one. A single slow window is a texture decode or a
-    // collection, and giving up resolution for one is permanent — measured
-    // walking a 219 fps universe down four steps on load-time readings alone.
-    sampling.slowWindows += 1;
-    if (sampling.slowWindows < ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING) {
-      return;
-    }
-    sampling.slowWindows = 0;
-    sampling.pixelRatio = nextPixelRatio;
-    // Re-arm the warm-up: reallocating every render target makes the next frame
-    // slow on its own, and measuring that would chase the change it just made.
-    sampling.warmUpSeconds = 0;
-    setDpr(nextPixelRatio);
   });
 
   return null;
@@ -255,7 +242,14 @@ function SceneReadySignal({ onSceneReady }: { onSceneReady: (graphicsBackend: Cl
   // for. Those two answers differ for exactly the population §19.5 is trying to
   // count — a WebGPURenderer that fell back to its WebGL2 backend.
   const renderer = useThree((state) => state.gl);
+  // A family whose post chain is still being built draws nothing yet, so it is
+  // not ready yet — see `ComposedFrameChainPendingContext` for the 58 programs
+  // that waiting saves and the veil it keeps up meanwhile.
+  const composedFrameChainPending = useComposedFrameChainPending();
   useFrame(() => {
+    if (composedFrameChainPending.current) {
+      return;
+    }
     if (!hasSignaledReference.current) {
       hasSignaledReference.current = true;
       onSceneReady(clientRenderBackendOf(renderer));
@@ -498,6 +492,14 @@ export function UniverseCanvas({
   // preview both pass one, and a device tier is not entitled to overrule a
   // decision the calling screen made about its own layout.
   const activeDevicePixelRatioRange = devicePixelRatioRange ?? deviceRenderProfile.devicePixelRatioRange;
+  // The ratio AdaptiveResolution has given back to, tagged with the scene it was
+  // measured on. See that component for why it lives here and not in fiber's
+  // store; the tag is what returns every new world to the full range, which a
+  // mount used to do only because fiber happened to re-apply the range then.
+  const [adaptivePixelRatio, setAdaptivePixelRatio] = useState<{
+    sceneInstanceKey: string;
+    pixelRatio: number;
+  } | null>(null);
   const ambientSoundscape = useAmbientSoundscape(scene, enableAmbientSound);
   const [hoveredPlanet, setHoveredPlanet] = useState<PlanetSceneConfig | null>(null);
   const planetPositionTrackerReference = useRef<Map<string, Vector3>>(new Map());
@@ -510,6 +512,8 @@ export function UniverseCanvas({
    * handler. See `sceneStillCapture.ts`.
    */
   const composedFrameDrawerReference = useRef<(() => void) | null>(null);
+  /** Written by `NodePostEffects`, read by `SceneReadySignal`. See `sceneStillCapture.ts`. */
+  const composedFrameChainPendingReference = useRef(false);
   // Only a family with a ground plane the camera can clip through (currently
   // ocean) ever writes into this; CameraRig's clamp is a no-op while it is null.
   const terrainHeightSamplerReference = useRef<TerrainHeightSampler>({ current: null });
@@ -727,6 +731,21 @@ export function UniverseCanvas({
     `${graphicsHostKey}-${seed}-${cameraPosition[1].toFixed(2)}` +
     `-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
   const isSceneReady = lastReadySceneInstanceKey === sceneInstanceKey;
+  // Cleared on every key change, not only filtered by the tag below: the create
+  // page derives its seed from the form inputs, so changing an option and
+  // changing it back returns to the SAME key — and a tag alone would hand the
+  // revisited scene the ratio it was reduced to last time, which the controller
+  // never climbs back from. Set during render, React's pattern for state derived
+  // from a prop change.
+  const [sceneInstanceKeyOfAdaptiveState, setSceneInstanceKeyOfAdaptiveState] = useState(sceneInstanceKey);
+  if (sceneInstanceKeyOfAdaptiveState !== sceneInstanceKey) {
+    setSceneInstanceKeyOfAdaptiveState(sceneInstanceKey);
+    setAdaptivePixelRatio(null);
+  }
+  const canvasDevicePixelRatio =
+    adaptivePixelRatio?.sceneInstanceKey === sceneInstanceKey
+      ? adaptivePixelRatio.pixelRatio
+      : activeDevicePixelRatioRange;
   // Armed again once the rebuild has been COMMITTED rather than once it has
   // drawn. React unmounts the failing canvas in the same commit that changes
   // the key, so its loop is already stopped by the time this runs, and a second
@@ -898,7 +917,7 @@ export function UniverseCanvas({
             shadows={
               deviceRenderProfile.allowsShadows && (isForestFamilyScene || isOceanFamilyScene) ? "percentage" : false
             }
-            dpr={activeDevicePixelRatioRange}
+            dpr={canvasDevicePixelRatio}
             // AgX rolls hot highlights off more gracefully than the default ACES
             // (no neon clipping on lit planets). The ocean is the exception, and
             // it is not a preference: that family's whole grade was designed and
@@ -1064,6 +1083,7 @@ export function UniverseCanvas({
                 that does not set NEXT_PUBLIC_PARITY_HARNESS. */}
             {harnessIsEnabled() ? <GraphicsResidencyProbe /> : null}
             <ComposedFrameDrawerContext.Provider value={composedFrameDrawerReference}>
+            <ComposedFrameChainPendingContext.Provider value={composedFrameChainPendingReference}>
             {/* THE DOWNLOAD BUTTON AND EVERY TRANSITION DEPEND ON THIS ON THE
                 NODE PATH. Its canvas reads back empty — 0 of 256 samples
                 carrying alpha AND 0 of 256 carrying colour, on both backends —
@@ -1195,7 +1215,10 @@ export function UniverseCanvas({
                   }}
                 />
               </Suspense>
-              <AdaptiveResolution isSceneReady={isSceneReady} />
+              <AdaptiveResolution
+                isSceneReady={isSceneReady}
+                onPixelRatioChange={(pixelRatio) => setAdaptivePixelRatio({ sceneInstanceKey, pixelRatio })}
+              />
               <CameraRig
                 selectedPlanetKey={selectedPlanetKey ?? null}
                 minimumDistance={isForestFamilyScene ? FOREST_MINIMUM_CAMERA_DISTANCE : undefined}
@@ -1212,6 +1235,7 @@ export function UniverseCanvas({
             </Fragment>
             </TerrainHeightSamplerContext.Provider>
             </PlanetPositionTrackerContext.Provider>
+            </ComposedFrameChainPendingContext.Provider>
             </ComposedFrameDrawerContext.Provider>
           </Canvas>
           )}
