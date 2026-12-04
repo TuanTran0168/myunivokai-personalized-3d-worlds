@@ -12,6 +12,7 @@ import { getSoftCircleTexture } from "@/features/scene-renderers/shared/softCirc
 import { mixHexColors, type TerrainHeightSampler } from "./forestMath";
 import { ForestPondWater, ForestWaterShoreline } from "./ForestPondWater";
 import { LANDMARK_MODEL_CATALOG, natureModelUrl, normalizationForObject } from "./forestModels";
+import { applyLoadedModelTextureQuality } from "../shared/textureQuality";
 
 // The clickable POI layer — one hero object per Nature DNA landmark, the
 // forest's counterpart of planets. Hover feeds the canvas tooltip, click
@@ -64,15 +65,30 @@ function LandmarkModelShape({ landmarkKind, accentColor, yawRadians }: LandmarkM
   const definition = LANDMARK_MODEL_CATALOG[landmarkKind] ?? LANDMARK_MODEL_CATALOG.heartTree;
   const gltf = useGLTF(natureModelUrl(definition));
 
-  const preparedScene = useMemo(() => {
+  const preparedModel = useMemo(() => {
+    // Applied to the SOURCE rather than to the clone: `clone(true)` copies the
+    // material references, and a cloned material carries the same texture
+    // objects, so sharpening the source sharpens every clone ever taken of it —
+    // and does it once, on the one copy drei's cache keeps.
+    applyLoadedModelTextureQuality(gltf.scene);
     const cloned = gltf.scene.clone(true);
     const accent = new Color(accentColor);
+    // Only the tints replaced below. `clone(true)` shares geometry AND material
+    // references with the GLB in drei's process-wide cache, so everything this
+    // traverse leaves alone belongs to that cache — see
+    // `UniverseCanvas.tsx:569-577` for what freeing it costs.
+    const ownedMaterials: MeshStandardMaterial[] = [];
     cloned.traverse((object) => {
       const mesh = object as Mesh;
       if (!mesh.isMesh) {
         return;
       }
       mesh.castShadow = true;
+      // A landmark is the one object in the scene a visitor walks up to, so it
+      // is the worst place to have a surface that ignores the shadow it is
+      // standing in. See forestModels.ts for why this costs a sample rather
+      // than a pass.
+      mesh.receiveShadow = true;
       const material = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
       if (material && ACCENT_TINT_MATERIAL_NAME_PATTERN.test(material.name ?? "")) {
         const tintedMaterial = (material as MeshStandardMaterial).clone();
@@ -81,11 +97,20 @@ function LandmarkModelShape({ landmarkKind, accentColor, yawRadians }: LandmarkM
         tintedMaterial.emissiveIntensity = /flower/i.test(material.name ?? "")
           ? FLOWER_ACCENT_EMISSIVE_INTENSITY
           : FOLIAGE_ACCENT_EMISSIVE_INTENSITY;
+        ownedMaterials.push(tintedMaterial);
         mesh.material = tintedMaterial;
       }
     });
-    return cloned;
+    return { scene: cloned, ownedMaterials };
   }, [accentColor, gltf.scene]);
+  /** Only the tints this component minted; the cache's own materials stay. */
+  useEffect(() => {
+    return () => {
+      for (const material of preparedModel.ownedMaterials) {
+        material.dispose();
+      }
+    };
+  }, [preparedModel]);
 
   const { scale, footOffsetY } = useMemo(
     () => normalizationForObject(gltf.scene, definition.targetHeight),
@@ -95,7 +120,7 @@ function LandmarkModelShape({ landmarkKind, accentColor, yawRadians }: LandmarkM
   return (
     <group rotation={[0, yawRadians, 0]}>
       <group position={[0, footOffsetY, 0]} scale={scale}>
-        <primitive object={preparedScene} />
+        <primitive object={preparedModel.scene} />
       </group>
       {landmarkKind === "lanternShrine" ? (
         <pointLight position={[0, LANTERN_LIGHT_HEIGHT, 0]} color={accentColor} intensity={2.6} distance={9} decay={2} />

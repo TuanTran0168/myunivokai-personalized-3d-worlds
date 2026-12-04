@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { AdditiveBlending, BackSide, Color, Float32BufferAttribute, SphereGeometry, Vector3 } from "three";
 import type { ForestLightingConfig, ForestWeatherConfig } from "@/lib/types";
 import { getSoftCircleTexture } from "@/features/scene-renderers/shared/softCircleTexture";
@@ -91,6 +91,13 @@ export function ForestSkyDome({ lighting, weather }: ForestSkyDomeProps) {
     geometry.setAttribute("color", new Float32BufferAttribute(vertexColors, 3));
     return geometry;
   }, [cloudCoverage, fogColor, timeOfDay]);
+  /** The dome's geometry carries its own vertex-colour attribute; both go together. */
+  useEffect(() => {
+    return () => {
+      domeGeometry.dispose();
+    };
+  }, [domeGeometry]);
+
 
   const sunPosition = useMemo(
     () => sunDirectionFromLighting(lighting).multiplyScalar(SUN_SPRITE_DISTANCE),

@@ -1,7 +1,6 @@
 "use client";
 
 import { useMemo } from "react";
-import { Environment } from "@react-three/drei";
 import type { SceneRendererProps } from "@/features/scene-renderers/types";
 import { pointsOfInterestFromScene } from "@/lib/scene";
 import {
@@ -13,6 +12,7 @@ import {
   maximumLakeRadiusFromTerrain,
   treelineRadiusFromTerrain
 } from "./forestMath";
+import { SharedHdriEnvironment } from "@/features/scene-renderers/shared/SharedHdriEnvironment";
 import { natureHdriUrlForKey } from "./forestModels";
 import { ForestAmbientParticles } from "./ForestAmbientParticles";
 import { ForestDistantTreeline } from "./ForestDistantTreeline";
@@ -132,8 +132,17 @@ export function ForestRenderer({ scene, selectedPlanetKey, hoveredPlanetKey, onH
 
       {/* Image-based environment lighting: a self-hosted Poly Haven pure-sky
           HDRI per time of day (config lighting.hdriKey). Lighting only — the
-          procedural sky dome stays the visible background. */}
-      <Environment files={natureHdriUrlForKey(lighting?.hdriKey)} environmentIntensity={ENVIRONMENT_LIGHTING_INTENSITY} />
+          procedural sky dome stays the visible background.
+
+          NOT `<Environment files={...}>`, and the difference is not cosmetic:
+          that branch of drei disposes the process-wide cached texture on
+          unmount, which takes the PMREM of whichever renderer is drawing at the
+          time with it. SharedHdriEnvironment.tsx has the validation error and
+          the ordering that produces it. */}
+      <SharedHdriEnvironment
+        hdriUrl={natureHdriUrlForKey(lighting?.hdriKey)}
+        environmentIntensity={ENVIRONMENT_LIGHTING_INTENSITY}
+      />
 
       <hemisphereLight
         args={[lighting?.ambientColor ?? "#9DB4C8", HEMISPHERE_GROUND_COLOR, HEMISPHERE_LIGHT_INTENSITY]}

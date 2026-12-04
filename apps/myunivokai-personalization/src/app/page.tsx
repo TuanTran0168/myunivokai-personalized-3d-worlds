@@ -23,7 +23,7 @@ import { toggleItem } from "@/lib/formSelection";
 import { activeSectionIndex, isScrolledToEnd, resolveActiveSectionId } from "@/lib/formSectionProgress";
 import { FORM_RAIL_ELEMENT_ID } from "@/lib/formRailCollapse";
 import { useWorldChromeCollapse, WorldChromeToggle } from "@/components/WorldChromeToggle";
-import { PREVIEW_REBUILD_DEBOUNCE_MILLISECONDS, useDebouncedValue } from "@/lib/useDebouncedValue";
+import { PREVIEW_REBUILD_DEBOUNCE_MILLISECONDS, useDebouncedValue, useValueHeldWhile } from "@/lib/useDebouncedValue";
 import { pointsOfInterestFromScene } from "@/lib/scene";
 import { planetIdentityKey } from "@/features/scene-renderers/planetIdentity";
 import { prefetchSceneRendererForFamily } from "@/features/scene-renderers/registry";
@@ -282,7 +282,7 @@ export default function HomePage() {
         // it leaves the form saying ocean while the world stays a universe.
         // That was the bug — a preferred family that filled the picker and
         // changed nothing anybody could see.
-        showWorldFamilyOnCanvas(currentValues.worldFamily, filledValues.worldFamily);
+        void showWorldFamilyOnCanvas(currentValues.worldFamily, filledValues.worldFamily);
         setPreferredWorldStyle(filledValues.preferredWorldStyle);
         setFavoriteColors(filledValues.favoriteColors);
         setWasFilledFromProfile(true);
@@ -317,7 +317,7 @@ export default function HomePage() {
     // Same rule as the autofill above: emptying the form has to carry the
     // canvas back to the family the form opens with, or the world keeps
     // showing the profile's ocean under a blank universe form.
-    showWorldFamilyOnCanvas(worldFamily, CREATE_FORM_INITIAL_VALUES.worldFamily);
+    void showWorldFamilyOnCanvas(worldFamily, CREATE_FORM_INITIAL_VALUES.worldFamily);
     setPreferredWorldStyle(CREATE_FORM_INITIAL_VALUES.preferredWorldStyle);
     setFavoriteColors(CREATE_FORM_INITIAL_VALUES.favoriteColors);
     setWasFilledFromProfile(false);
@@ -379,17 +379,40 @@ export default function HomePage() {
    * `fromFamily` is passed rather than read from state because one caller is a
    * network callback whose closure may be several renders old.
    *
-   * The still is captured HERE, before the state update, and that ordering is
-   * the whole trick: one render later React may have swapped the canvas for the
-   * next family's and the frame worth keeping no longer exists. A capture that
-   * comes back null (no canvas yet, a cleared GL buffer, a zero-size box)
-   * simply means no transition — the family still changes, immediately.
+   * The still is captured HERE, before the state update that swaps the canvas,
+   * and that ordering is the whole trick: one render later React may have
+   * mounted the next family's canvas and the frame worth keeping no longer
+   * exists. A capture that comes back null (no canvas yet, a cleared GL buffer,
+   * a zero-size box) simply means no transition — the family still changes,
+   * immediately.
+   *
+   * **THE CAPTURE IS A PROMISE NOW** — the node renderer has no synchronous
+   * readback — so "before the state update" had to be restated rather than
+   * assumed. The state update that matters is `setRenderedWorldFamily`, which
+   * is what the `<Canvas>` is keyed on, and it is still on the far side of the
+   * await. `setWorldFamily` moved to the near side deliberately: it drives the
+   * picker, not the canvas, and a picker that waits for a GPU readback before
+   * it highlights is a click that feels dropped.
    */
-  function showWorldFamilyOnCanvas(fromFamily: WorldFamily, nextFamily: WorldFamily) {
+  async function showWorldFamilyOnCanvas(fromFamily: WorldFamily, nextFamily: WorldFamily) {
     if (!isWorldChangeWorthPlaying(fromFamily, nextFamily)) {
       return;
     }
-    const still = captureSceneStill(sceneContainerReference.current);
+    // THE FORM MOVES FIRST AND THE CANVAS FOLLOWS, which is what this function
+    // was already doing and is now the reason the `await` below is safe.
+    // `worldFamily` is what the picker shows and `renderedWorldFamily` is what
+    // the canvas draws — the <Canvas> is keyed on the second one — so setting
+    // the first before the capture leaves the picture on screen exactly where
+    // the still needs it, and keeps the picker responding on the click rather
+    // than on a GPU readback.
+    setWorldFamily(nextFamily);
+    // A capture that THROWS is treated as a capture that came back empty, and
+    // that is no longer only tidiness. `renderedWorldFamily` catching up with
+    // `worldFamily` is what releases the held canvas payload, so a rejection
+    // here — this reads back from the GPU on the node path — would leave the
+    // preview frozen against every later form edit instead of merely skipping
+    // one animation.
+    const still = await captureSceneStill(sceneContainerReference.current).catch(() => null);
     if (still) {
       transitionTokenReference.current += 1;
       setIsSceneReady(false);
@@ -406,7 +429,6 @@ export default function HomePage() {
       // No picture to carry off, so nothing to wait for: the canvas swaps now.
       setRenderedWorldFamily(nextFamily);
     }
-    setWorldFamily(nextFamily);
   }
 
   /** The picker's own handler: the family change, plus the style that goes with it. */
@@ -414,7 +436,7 @@ export default function HomePage() {
     if (!isWorldChangeWorthPlaying(worldFamily, nextFamily)) {
       return;
     }
-    showWorldFamilyOnCanvas(worldFamily, nextFamily);
+    void showWorldFamilyOnCanvas(worldFamily, nextFamily);
     // A style belongs to exactly one family now, and the gateway returns 400
     // for one family's style posted to another. Reset to the family's own
     // neutral style rather than carrying the old value across — the neutral is
@@ -559,6 +581,44 @@ export default function HomePage() {
   // state) so the preview's planet count and names match the generated world,
   // and debounced so typing does not rebuild the canvas on every keystroke.
   const debouncedPayload = useDebouncedValue(payload, PREVIEW_REBUILD_DEBOUNCE_MILLISECONDS);
+  /**
+   * WHETHER A WORLD CHANGE IS STILL CARRYING THE OLD WORLD OFF.
+   *
+   * Derived from the invariant this file already states rather than stored:
+   * `worldFamily` is what the form says, `renderedWorldFamily` is what the
+   * canvas shows, and they are allowed to differ only for the length of a
+   * departure. So they differ exactly when a departure is in flight, and there
+   * is no second piece of state that can be left switched on by a path that
+   * forgot to switch it off.
+   */
+  const isWorldChangeDeparting = worldFamily !== renderedWorldFamily;
+  /**
+   * THE PAYLOAD THE CANVAS IS BUILT FROM, which lags for exactly as long as its
+   * family does.
+   *
+   * `renderedWorldFamily` deferred the FAMILY so that the destination is not
+   * mounted into the departure animation, and that was half the job. The other
+   * half is that picking a family also resets the world style, the style is
+   * part of `previewSeedFromInputs`, and the seed is part of the `<Canvas>`
+   * key — so 300 ms after the click the debounce landed and React tore down and
+   * rebuilt THE WORLD BEING LEFT, mid-departure, on a canvas whose whole
+   * purpose at that moment was to be carried off the screen.
+   *
+   * Measured on a production build with a real GPU, a phase trace of one
+   * forest switch: the canvas count went 1 -> 0 -> 1 at 447/513 ms (the style's
+   * debounce) and again at 810/871 ms (the real commit, at `onDeparted`). Two
+   * full mounts per world change, on every family, in every build.
+   *
+   * It cost more than the wasted mount. `onSceneReady` fires per canvas and the
+   * page holds ONE boolean for it, so the discarded rebuild of the outgoing
+   * world reported the destination ready — and `WorldTransition` says in as
+   * many words what that does: "if it starts true the hold ends after its floor
+   * and the arrival unfolds a world that has not drawn itself." Which is the
+   * reported symptom, exactly: the animation plays and then the scene freezes,
+   * because the freeze is the destination mounting AFTER the arrival rather
+   * than under the loader that exists to cover it.
+   */
+  const canvasPayload = useValueHeldWhile(debouncedPayload, isWorldChangeDeparting);
   // True only until the visitor changes ANY field from its starting value.
   // Ocean's live preview uses this to show its calm sunlit-surface default
   // instead of whatever the fixed placeholder seed happens to roll — see
@@ -567,8 +627,8 @@ export default function HomePage() {
   // "a nice solar system" / "a nice forest," which is exactly the property
   // ocean's underwater states don't all share.
   const isPreviewUncustomized = useMemo(
-    () => JSON.stringify(debouncedPayload) === JSON.stringify(initialPayloadReference.current),
-    [debouncedPayload]
+    () => JSON.stringify(canvasPayload) === JSON.stringify(initialPayloadReference.current),
+    [canvasPayload]
   );
   // Same inputs, family-specific mirror: the preview always renders with the
   // exact renderer the generated world will use.
@@ -578,12 +638,17 @@ export default function HomePage() {
   // scene the moment the picker is clicked would mount the destination
   // straight into the departure animation, which is precisely what the
   // deferred commit exists to prevent.
+  //
+  // AND ON canvasPayload, NOT debouncedPayload, for the same reason and after
+  // the same bug: deferring only the family left the style reset that goes with
+  // a family change free to land mid-departure and rebuild the outgoing world.
+  // Both of this scene's inputs are now held for exactly the same window.
   const previewScene = useMemo(
     () =>
-      buildPreviewSceneForFamily(renderedWorldFamily, debouncedPayload, {
+      buildPreviewSceneForFamily(renderedWorldFamily, canvasPayload, {
         showCalmSurfaceDefault: isPreviewUncustomized
       }),
-    [debouncedPayload, isPreviewUncustomized, renderedWorldFamily]
+    [canvasPayload, isPreviewUncustomized, renderedWorldFamily]
   );
 
   // The preview mounts the selected family immediately, so that chunk is already
@@ -604,6 +669,20 @@ export default function HomePage() {
   const previewPointsOfInterest = useMemo(() => pointsOfInterestFromScene(previewScene), [previewScene]);
   useEffect(() => {
     setSelectedPreviewPointKey(null);
+    // AND READINESS GOES WITH IT, because a new preview scene is a new
+    // `<Canvas>` and a canvas that has not drawn is not ready.
+    //
+    // `isSceneReady` is one boolean standing for "the canvas on screen has
+    // rendered a frame", and `onSceneReady` fires once per canvas — so any
+    // remount leaves the boolean describing a canvas that no longer exists.
+    // `showWorldFamilyOnCanvas` already clears it for the remount IT causes;
+    // this clears it for every other one, and the difference matters because
+    // `WorldTransition` reads it as `isDestinationReady`: a stale true ends the
+    // hold at its 420 ms floor and unfolds the arrival over a world that is
+    // still being built. That is the reported "the animation plays and then it
+    // freezes", and the held payload above removes the remount that caused it —
+    // this makes the next one harmless rather than the next bug.
+    setIsSceneReady(false);
   }, [previewScene]);
 
   function handleSelectPreviewPoint(pointOfInterest: PlanetSceneConfig | null) {

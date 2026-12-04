@@ -1,7 +1,7 @@
 "use client";
 
 import { Canvas, useFrame, useThree, type RootState } from "@react-three/fiber";
-import { Suspense, useMemo, useRef, useState } from "react";
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { Vector3 } from "three";
 import type { PlanetSceneConfig, SceneConfig } from "@/lib/types";
 import { backgroundColorFromScene, isForestScene, isOceanScene, pointsOfInterestFromScene, CANONICAL_FALLBACK_SEED } from "@/lib/scene";
@@ -30,27 +30,54 @@ import { CanvasLoader } from "@/features/scene-renderers/shared/CanvasLoader";
 import { WebGLFailureBoundary } from "@/features/scene-renderers/shared/WebGLFailureBoundary";
 import { useDeviceQualityTier } from "@/features/scene-renderers/shared/useDeviceQualityTier";
 import {
+  clientRenderBackendOf,
   clientRenderFamilyForSceneType,
   reportClientRender,
+  CLIENT_RENDER_BACKEND_UNKNOWN,
   CLIENT_RENDER_OUTCOME_RENDERED,
-  CLIENT_RENDER_OUTCOME_WEBGL_FAILED
+  CLIENT_RENDER_OUTCOME_WEBGL_FAILED,
+  type ClientRenderGraphicsBackend
 } from "@/features/scene-renderers/shared/reportClientRender";
 import {
-  ADAPTIVE_SAMPLE_WINDOW_SECONDS,
-  ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING,
-  ADAPTIVE_WARM_UP_SECONDS,
-  adaptiveDevicePixelRatio
+  advanceAdaptiveSampling,
+  composerMultisamplingFor,
+  initialAdaptiveSamplingState
 } from "@/features/scene-renderers/shared/renderQuality";
 import { PostEffects } from "@/features/scene-renderers/shared/PostEffects";
 import { NodePostEffects } from "@/features/scene-renderers/shared/NodePostEffects";
+import { SceneStillBridge } from "@/features/scene-renderers/shared/SceneStillBridge";
+import {
+  ComposedFrameChainPendingContext,
+  ComposedFrameDrawerContext,
+  useComposedFrameChainPending
+} from "@/features/scene-renderers/shared/sceneStillCapture";
 import { rendererToneMappingForFamily } from "@/features/scene-renderers/shared/sceneToneMapping";
 import { loadNodeMaterialModules } from "@/features/scene-renderers/shared/nodeMaterials";
-import {
-  parityHarnessRequest,
-  PARITY_RENDERER_WEBGL,
-  PARITY_RENDERER_WEBGPU_FORCED_WEBGL
-} from "@/features/scene-renderers/shared/parityHarness";
+import { harnessIsEnabled, parityHarnessRequest } from "@/features/scene-renderers/shared/parityHarness";
 import { ParityHarnessBridge } from "@/features/scene-renderers/shared/ParityHarnessBridge";
+import { GraphicsResidencyProbe } from "@/features/scene-renderers/shared/GraphicsResidencyProbe";
+import {
+  buildsNodeRenderer,
+  forcesWebGLBackend,
+  nodeRendererRollout,
+  rendererDecisionFor,
+  rendererDecisionNeedsAdapterAnswer,
+  rendererRemountSuffix
+} from "@/features/scene-renderers/shared/rendererSelection";
+import { useWebGPUAdapterAvailability } from "@/features/scene-renderers/shared/useWebGPUAdapterAvailability";
+import { watchGraphicsDevice } from "@/features/scene-renderers/shared/graphicsDeviceLoss";
+import {
+  MAXIMUM_GRAPHICS_HOST_REBUILDS,
+  graphicsHostRebuildSuffix,
+  isGraphicsApiFailureMessage
+} from "@/features/scene-renderers/shared/graphicsRenderFailure";
+import { NodeRendererRelease } from "@/features/scene-renderers/shared/NodeRendererRelease";
+import {
+  nodeRendererForCanvas,
+  scheduleNodeRendererRelease
+} from "@/features/scene-renderers/shared/nodeRendererOwnership";
+import { NodePipelineWarmUpBridge } from "@/features/scene-renderers/shared/NodePipelineWarmUpBridge";
+import { SceneInstanceBridge } from "@/features/scene-renderers/shared/SceneInstanceBridge";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
 
@@ -96,6 +123,15 @@ const OCEAN_FALLBACK_WIND_SPEED_METRES_PER_SECOND = 13;
 const CANVAS_DEVICE_PIXEL_RATIO_RANGE: [number, number] = [1, 3];
 
 /**
+ * The invariant half of the `<Canvas>` key.
+ *
+ * A key is a string and the renderer suffix is empty for every ordinary
+ * choice, so without a prefix the ordinary key would be `""` — legal, but a
+ * value nobody reading a React DevTools tree would recognise as deliberate.
+ */
+const GRAPHICS_HOST_KEY_PREFIX = "graphics-host";
+
+/**
  * Skips a synchronous diagnostic readback on every shader program's first use.
  *
  * `WebGLRenderer.debug.checkShaderErrors` (on by default) has three.js read
@@ -107,7 +143,7 @@ const CANVAS_DEVICE_PIXEL_RATIO_RANGE: [number, number] = [1, 3];
  * instead of the scene silently rendering nothing.
  *
  * On its own this is a small, real saving, not a fix for the freeze a first
- * scene mount causes (see the note on `canvasRemountKey` for what that freeze
+ * scene mount causes (see the note on `sceneInstanceKey` for what that freeze
  * actually is and why it was left alone). Profiling with this off showed the
  * same multi-second stall move into `getProgramParameter`, three.js's other
  * call in the same first-use path, reading back active uniform/attribute
@@ -148,61 +184,46 @@ function disableShaderErrorCheckingInProduction(state: RootState) {
  * and that was measured too. The monitor reports a FACTOR that saturates: once
  * it has fully declined it stops firing `onChange`, so a scene needing three
  * steps got one and settled at 36 fps having been told it was finished.
+ *
+ * # It reports the ratio UPWARDS instead of calling `setDpr`
+ *
+ * Fiber re-applies the `<Canvas>` `dpr` prop on every render of the canvas
+ * (`events-*.esm.js:15823`: `if (dpr && state.viewport.dpr !==
+ * calculateDpr(dpr)) state.setDpr(dpr)`), and with a range for a prop that
+ * resolves to the display's own ratio. So any re-render of this component's
+ * parent silently undid an adjustment while this controller went on believing
+ * its own number. Measured on a direct forest open at devicePixelRatio 2: the
+ * canvas went 2520x1575, 2160x1350, 2880x1800, 1800x1125 inside one minute,
+ * every change reallocating every render target, one of them a 2.1-second
+ * hitch in the middle of an orbit. The ratio now lives in the parent's state and
+ * reaches fiber AS the prop, so a re-render applies the same number again.
+ *
+ * Seeded from what the renderer is ACTUALLY rendering at, never from the
+ * canvas's ceiling. Seeding it from the ceiling was measured and was worse than
+ * doing nothing: the range tops out at 3, a display at 2 starts there, and the
+ * first "step down" from the ceiling computed 2.75 — RAISING the ratio on a
+ * scene that was already too slow, taking a 30 fps forest to 19. When that
+ * reading is taken is `advanceAdaptiveSampling`'s concern.
  */
-function AdaptiveResolution({ isSceneReady }: { isSceneReady: boolean }) {
-  const setDpr = useThree((state) => state.setDpr);
+function AdaptiveResolution({
+  isSceneReady,
+  onPixelRatioChange
+}: {
+  isSceneReady: boolean;
+  onPixelRatioChange: (pixelRatio: number) => void;
+}) {
   const renderer = useThree((state) => state.gl);
-  // Seeded from what the renderer is ACTUALLY rendering at, never from the
-  // canvas's ceiling. Seeding it from the ceiling was measured and was worse
-  // than doing nothing: the range tops out at 3, a display at 2 starts there,
-  // and the first "step down" from the ceiling computed 2.75 — RAISING the
-  // ratio on a scene that was already too slow, taking a 30 fps forest to 19.
-  const samplingReference = useRef({
-    pixelRatio: renderer.getPixelRatio(),
-    frames: 0,
-    elapsedSeconds: 0,
-    warmUpSeconds: 0,
-    slowWindows: 0
-  });
+  const samplingReference = useRef(initialAdaptiveSamplingState());
 
   useFrame((_, deltaSeconds) => {
-    // Named 'sampling', not 'window': shadowing the global inside a hot frame
-    // callback is exactly the kind of thing that reads fine and then bites.
-    const sampling = samplingReference.current;
     if (!isSceneReady) {
       return;
     }
-    if (sampling.warmUpSeconds < ADAPTIVE_WARM_UP_SECONDS) {
-      sampling.warmUpSeconds += deltaSeconds;
-      return;
+    const step = advanceAdaptiveSampling(samplingReference.current, deltaSeconds, renderer.getPixelRatio());
+    samplingReference.current = step.state;
+    if (step.nextPixelRatio !== null) {
+      onPixelRatioChange(step.nextPixelRatio);
     }
-    sampling.frames += 1;
-    sampling.elapsedSeconds += deltaSeconds;
-    if (sampling.elapsedSeconds < ADAPTIVE_SAMPLE_WINDOW_SECONDS) {
-      return;
-    }
-    const framesPerSecond = sampling.frames / sampling.elapsedSeconds;
-    sampling.frames = 0;
-    sampling.elapsedSeconds = 0;
-
-    const nextPixelRatio = adaptiveDevicePixelRatio(sampling.pixelRatio, framesPerSecond);
-    if (nextPixelRatio === sampling.pixelRatio) {
-      sampling.slowWindows = 0;
-      return;
-    }
-    // Two in a row, not one. A single slow window is a texture decode or a
-    // collection, and giving up resolution for one is permanent — measured
-    // walking a 219 fps universe down four steps on load-time readings alone.
-    sampling.slowWindows += 1;
-    if (sampling.slowWindows < ADAPTIVE_SLOW_WINDOWS_BEFORE_ACTING) {
-      return;
-    }
-    sampling.slowWindows = 0;
-    sampling.pixelRatio = nextPixelRatio;
-    // Re-arm the warm-up: reallocating every render target makes the next frame
-    // slow on its own, and measuring that would chase the change it just made.
-    sampling.warmUpSeconds = 0;
-    setDpr(nextPixelRatio);
   });
 
   return null;
@@ -213,12 +234,25 @@ function AdaptiveResolution({ isSceneReady }: { isSceneReady: boolean }) {
  * means "textures resolved and pixels are on screen" — the moment the canvas
  * may fade in over the loading veil.
  */
-function SceneReadySignal({ onSceneReady }: { onSceneReady: () => void }) {
+function SceneReadySignal({ onSceneReady }: { onSceneReady: (graphicsBackend: ClientRenderGraphicsBackend) => void }) {
   const hasSignaledReference = useRef(false);
+  // THE BACKEND IS READ FROM THE RENDERER, AND THIS COMPONENT IS WHY IT CAN BE.
+  // It is inside the <Canvas>, so it can ask the instance what it is; the
+  // component holding the telemetry is outside and only knows what it asked
+  // for. Those two answers differ for exactly the population §19.5 is trying to
+  // count — a WebGPURenderer that fell back to its WebGL2 backend.
+  const renderer = useThree((state) => state.gl);
+  // A family whose post chain is still being built draws nothing yet, so it is
+  // not ready yet — see `ComposedFrameChainPendingContext` for the 58 programs
+  // that waiting saves and the veil it keeps up meanwhile.
+  const composedFrameChainPending = useComposedFrameChainPending();
   useFrame(() => {
+    if (composedFrameChainPending.current) {
+      return;
+    }
     if (!hasSignaledReference.current) {
       hasSignaledReference.current = true;
-      onSceneReady();
+      onSceneReady(clientRenderBackendOf(renderer));
     }
   });
   return null;
@@ -314,6 +348,120 @@ export function UniverseCanvas({
   );
 
   /**
+   * Whether a `GPUDevice` has been lost on this page.
+   *
+   * One-way, and it survives the remount it causes because this state lives
+   * ABOVE the `<Canvas>` that is being replaced. §26 Phase 9 / §18.3(b): the
+   * recovery is a remount onto the WebGL2 backend rather than rebuilding every
+   * buffer, texture and pipeline on a fresh device.
+   */
+  const [graphicsDeviceLost, setGraphicsDeviceLost] = useState(false);
+
+  /**
+   * How many times this page has rebuilt its graphics host after a frame the
+   * graphics API refused. See `graphicsRenderFailure.ts` for the reported
+   * crash, for what is and is not known about its cause, and for why the budget
+   * is two rather than unlimited.
+   */
+  const [graphicsHostRebuildCount, setGraphicsHostRebuildCount] = useState(0);
+  // Mirrored in a ref because the listener below is registered once and would
+  // otherwise read the count from the render it was created in.
+  const graphicsHostRebuildCountReference = useRef(0);
+  // True between asking for a rebuild and getting one. A refused frame does not
+  // arrive alone — the loop draws many objects and the next one fails the same
+  // way — so without this a single bad frame would spend the whole rebuild
+  // budget in one go and land the visitor on the fallback for a fault one
+  // rebuild would have cleared.
+  const graphicsHostRebuildPendingReference = useRef(false);
+
+  /**
+   * TURNS A FRAME THE GRAPHICS API REFUSED INTO A REBUILD, THE WAY A LOST
+   * DEVICE ALREADY IS.
+   *
+   * `graphicsRenderFailure.ts` has the reported crash, what is known about it
+   * and what is not, and why this is a floor rather than a cure. The short
+   * version: an exception thrown inside the animation frame stops the loop, and
+   * since the graphics host stopped being keyed on the world there is no longer
+   * anything that would ever rebuild it — so the canvas keeps showing the last
+   * frame it managed and the page is done.
+   *
+   * On `window` rather than on an error boundary, and that is not a shortcut:
+   * the throw happens inside a `requestAnimationFrame` callback owned by
+   * fiber's render loop, which is outside React's call stack entirely. No
+   * boundary can see it. `WebGLFailureBoundary` reaches its own event the same
+   * way, for the same reason.
+   */
+  useEffect(() => {
+    function handleUncaughtError(event: ErrorEvent) {
+      if (graphicsHostRebuildPendingReference.current || !isGraphicsApiFailureMessage(event.message)) {
+        return;
+      }
+      if (graphicsHostRebuildCountReference.current >= MAXIMUM_GRAPHICS_HOST_REBUILDS) {
+        // Out of rebuilds. The WebGL2 path is the same answer device loss
+        // takes, and for the stronger reason here: whatever this is, rebuilding
+        // the same renderer has now failed to clear it twice.
+        setGraphicsDeviceLost(true);
+        return;
+      }
+      graphicsHostRebuildPendingReference.current = true;
+      graphicsHostRebuildCountReference.current += 1;
+      setGraphicsHostRebuildCount(graphicsHostRebuildCountReference.current);
+    }
+
+    window.addEventListener("error", handleUncaughtError, { capture: true });
+    return () => window.removeEventListener("error", handleUncaughtError, { capture: true });
+  }, []);
+
+
+  /**
+   * WHICH ROLLOUT THIS BUILD SHIPS, read once.
+   *
+   * Unset in production, which now means ON — the node renderer wherever the
+   * browser has a real WebGPU adapter. See `rendererSelection.ts` for what the
+   * other two values do and why the default moved.
+   */
+  const rollout = useMemo(() => nodeRendererRollout(), []);
+
+  /**
+   * Whether this page has to ask `navigator.gpu` before it can build anything.
+   *
+   * False for the harness, false under the kill switch, false when the rollout
+   * is `every-visitor`, and false once a device has been lost — in every one of
+   * those the renderer is already determined, and probing would be a driver
+   * call made to answer a question nothing asked.
+   */
+  const needsAdapterAnswer = rendererDecisionNeedsAdapterAnswer({
+    harnessRenderer: parityHarness?.renderer ?? null,
+    rollout,
+    graphicsDeviceLost
+  });
+
+  const webgpuAdapter = useWebGPUAdapterAvailability(needsAdapterAnswer);
+
+  /**
+   * WHICH RENDERER THIS CANVAS BUILDS — the one decision §26 Phase 9 adds, kept
+   * as a pure function in `rendererSelection.ts` so it can be argued with and
+   * tested without a GPU.
+   *
+   * **`isDecided` is false only while the adapter probe is outstanding**, and
+   * the canvas below is not rendered until it is true. That is the safety
+   * property that replaced "the flag ships off": a renderer cannot be changed
+   * after the `gl` factory has run, so the one moment this can be got right is
+   * before the `<Canvas>` exists.
+   */
+  const rendererDecision = useMemo(
+    () =>
+      rendererDecisionFor({
+        harnessRenderer: parityHarness?.renderer ?? null,
+        rollout,
+        webgpuAdapter,
+        graphicsDeviceLost
+      }),
+    [parityHarness, rollout, webgpuAdapter, graphicsDeviceLost]
+  );
+  const rendererChoice = rendererDecision.choice;
+
+  /**
    * Whether the renderer this canvas gets is a NODE renderer, which decides
    * which post chain can mount at all.
    *
@@ -325,26 +473,91 @@ export function UniverseCanvas({
    * and mounting the composer would fail at construction, before a frame, with
    * the whole canvas replaced by the failure boundary.
    */
-  const rendersWithNodePipeline = parityHarness !== null && parityHarness.renderer !== PARITY_RENDERER_WEBGL;
+  const rendersWithNodePipeline = buildsNodeRenderer(rendererChoice);
 
   // Classified once per mount, before the first frame, because shadows and the
   // postprocessing chain are decided when the canvas is created and cannot be
   // walked back by a frame-rate reading the way the pixel ratio can.
-  const deviceRenderProfile = useDeviceQualityTier();
+  //
+  // THE WEBGPU ADAPTER IS PROBED ONLY WHEN IT IS GOING TO DRAW. The WebGL probe
+  // this hook has always done reads a throwaway WebGL context, which cannot see
+  // a machine whose WEBGPU device is a CPU rasteriser — that machine answers
+  // "RTX 4060" and then renders every frame on the processor, at the top tier.
+  // Asking costs one `requestAdapter()`; asking on the classic path would cost
+  // it for an adapter nothing touches. §18.3(a).
+  const deviceRenderProfile = useDeviceQualityTier({
+    probesWebGPUAdapter: buildsNodeRenderer(rendererChoice) && !forcesWebGLBackend(rendererChoice)
+  });
   // An explicit range from a caller still wins. The share page and the create
   // preview both pass one, and a device tier is not entitled to overrule a
   // decision the calling screen made about its own layout.
   const activeDevicePixelRatioRange = devicePixelRatioRange ?? deviceRenderProfile.devicePixelRatioRange;
+  // The ratio AdaptiveResolution has given back to, tagged with the scene it was
+  // measured on. See that component for why it lives here and not in fiber's
+  // store; the tag is what returns every new world to the full range, which a
+  // mount used to do only because fiber happened to re-apply the range then.
+  const [adaptivePixelRatio, setAdaptivePixelRatio] = useState<{
+    sceneInstanceKey: string;
+    pixelRatio: number;
+  } | null>(null);
   const ambientSoundscape = useAmbientSoundscape(scene, enableAmbientSound);
   const [hoveredPlanet, setHoveredPlanet] = useState<PlanetSceneConfig | null>(null);
   const planetPositionTrackerReference = useRef<Map<string, Vector3>>(new Map());
+  /**
+   * Which call draws a composed frame, for the still capture to reuse.
+   *
+   * Written by `NodePostEffects` when it owns the frame, left null for the
+   * ocean, which mounts no chain. A ref rather than state on purpose: nothing
+   * re-renders when it changes, and the one reader asks for it inside a click
+   * handler. See `sceneStillCapture.ts`.
+   */
+  const composedFrameDrawerReference = useRef<(() => void) | null>(null);
+  /** Written by `NodePostEffects`, read by `SceneReadySignal`. See `sceneStillCapture.ts`. */
+  const composedFrameChainPendingReference = useRef(false);
   // Only a family with a ground plane the camera can clip through (currently
   // ocean) ever writes into this; CameraRig's clamp is a no-op while it is null.
   const terrainHeightSamplerReference = useRef<TerrainHeightSampler>({ current: null });
-  // Readiness is DERIVED from the remount key instead of reset in an effect:
-  // the same render that swaps the canvas already sees isSceneReady=false,
-  // so the veil covers the swap without a single black frame leaking through.
-  const [lastReadyCanvasKey, setLastReadyCanvasKey] = useState<string | null>(null);
+  // Readiness is DERIVED from the scene instance key instead of reset in an
+  // effect: the same render that swaps the scene already sees
+  // isSceneReady=false, so the veil covers the swap without a single black
+  // frame leaking through.
+  const [lastReadySceneInstanceKey, setLastReadySceneInstanceKey] = useState<string | null>(null);
+  // THE SAME TRICK FOR THE PIPELINE WARM-UP, and for the same reason readiness
+  // uses it: a scene that remounts must hold its frames again, and deriving
+  // that from the key means the render that swaps the scene already knows.
+  const [lastWarmedSceneInstanceKey, setLastWarmedSceneInstanceKey] = useState<string | null>(null);
+  /**
+   * The box the canvas draws in, and the element fiber listens on.
+   *
+   * It holds the `<Canvas>` and nothing else, and it OUTLIVES the canvas — both
+   * of which it has to, because it is passed as `eventSource`.
+   *
+   * # Why `eventSource` at all
+   *
+   * Without it, fiber connects its pointer handlers to its own wrapper div in
+   * `onCreated`: `state.events.connect(divRef.current)`. `onCreated` runs from
+   * the `Provider`'s mount effect, which is on the far side of an `await` of
+   * the `gl` factory — and this app's factory does a dynamic import of a second
+   * copy of three, `requestAdapter()` and `init()`. A canvas React let go of
+   * inside that window has had its ref nulled, and fiber calls
+   * `connect(null)`:
+   *
+   *   Uncaught TypeError: Cannot read properties of null (reading 'addEventListener')
+   *       at Object.connect (events-…esm.js)
+   *       at onCreated (react-three-fiber.esm.js)
+   *
+   * Reported from development on every page load, because React's StrictMode
+   * mounts, unmounts and remounts — so the first mount's factory always
+   * resolves into a canvas that is already gone. A persistent host removes the
+   * production occurrences of that window; it does not remove StrictMode's.
+   *
+   * Pointing `eventSource` at an element that is never null removes the crash
+   * outright rather than making it rarer. Fiber then sets `pointerEvents:
+   * "none"` on its own wrapper so events reach this box instead, and drei's
+   * `OrbitControls` follows it without being told — `events.connected` is the
+   * second term of its own `domElement || events.connected || gl.domElement`.
+   */
+  const canvasHostReference = useRef<HTMLDivElement | null>(null);
 
   const seed = String(scene?.seed ?? CANONICAL_FALLBACK_SEED);
   const backgroundColor = backgroundColorFromScene(scene);
@@ -418,13 +631,16 @@ export function UniverseCanvas({
       )
     : null;
 
-  // The key has to carry the position actually used, not the config's distance:
-  // a forest's framing comes from its lake, so the same rolled distance can want
-  // two different camera positions.
+  // TWO KEYS, AND UNTIL 2026-09-21 THERE WAS ONE. Everything below is the
+  // history of why there was one, kept because the reasons it was right are
+  // the reasons the split had to wait for the work that came first.
   //
-  // This key changing tears down the whole WebGL context, and that is
-  // EXPENSIVE — but as of the investigation below it is also load-bearing, so
-  // read this before trying to make it cheaper.
+  // The scene key has to carry the position actually used, not the config's
+  // distance: a forest's framing comes from its lake, so the same rolled
+  // distance can want two different camera positions.
+  //
+  // When these two were ONE key, it changing tore down the whole graphics
+  // context, and that was EXPENSIVE.
   //
   // React unmounting the old <Canvas> makes r3f call `forceContextLoss()` and
   // then `dispose(scene)`, and that dispose walks every object AND ITS PROPS,
@@ -444,42 +660,140 @@ export function UniverseCanvas({
   // The obvious fix — keep ONE <Canvas> for the page's whole life, move the
   // key down onto the scene contents, and apply the camera pose and tone curve
   // imperatively (r3f creates the camera once and passes `gl` straight to the
-  // WebGLRenderer constructor, so neither is re-read from props) — was built
-  // and measured. Its first switch is a big win: 2108 ms -> 401 ms, and
-  // `texSubImage2D` disappears from the profile entirely.
+  // renderer constructor, so neither is re-read from props) — was built and
+  // measured. Its first switch was a big win: 2108 ms -> 401 ms, and
+  // `texSubImage2D` disappeared from the profile entirely.
   //
-  // It was REVERTED because it leaks, unboundedly, and the leak is worse than
-  // the stall. Reading `renderer.info` after each change, with the context
-  // kept alive:
+  // It was REVERTED THE FIRST TIME because it leaked, unboundedly, and the leak
+  // was worse than the stall. Reading `renderer.info` after each change, with
+  // the context kept alive:
   //
   //   six family switches   geometries  58 -> 323, textures 37 -> 214, programs  26 -> 361
   //   ten form edits        geometries  58 -> 518, textures 37 -> 105, programs  26 -> 215
   //
-  // Nothing is ever released, and the block time climbs with it — the tenth
-  // form edit cost 2185 ms, worse than the remount it replaced. The cause is
-  // that r3f only frees a removed object via `disposeOnIdle`, which schedules
-  // the work at React's *IdlePriority*; a scene rendering continuously never
-  // yields an idle slot, so the queue is never drained. The synchronous
-  // `dispose(scene)` on full unmount is the only thing that actually collects
-  // this scene graph today.
+  // Nothing was ever released, and the block time climbed with it — the tenth
+  // form edit cost 2185 ms, worse than the remount it replaced. Two causes, and
+  // the second one is the one that was fixed:
   //
-  // Making the persistent canvas correct therefore means giving each renderer
-  // family explicit ownership of its own GPU resources, which cannot be done
-  // by a blanket traverse-and-dispose from here: the forest's meshes share
-  // geometry with the `useLoader` GLTF cache (three's `clone()` shares
-  // geometry and material references), so disposing what a scene traverse
-  // finds would break the cache for every later mount. That is a real,
-  // separate piece of work per family, and is not what shipped here.
+  //   - r3f frees a removed object via `disposeOnIdle`, which schedules the
+  //     work at React's *IdlePriority* (`events-…esm.js`, `disposeOnIdle` /
+  //     `removeChild`). Still true in 9.7.0.
+  //   - AND IT NEVER TOUCHES A `<primitive>` AT ALL — "Never dispose of
+  //     primitives because their state may be kept outside of React", in its
+  //     own words. Every heavy thing this app builds is built in a `useMemo`
+  //     and mounted as a primitive or passed as a `geometry=` / `material=`
+  //     prop, and fiber disposes none of those. The synchronous
+  //     `dispose(scene)` on full unmount was the only thing collecting them.
   //
-  // What DOES already help, for anyone using their normal Chrome rather than a
+  // So the precondition was giving each family explicit ownership of its own
+  // GPU resources, which cannot be done by a blanket traverse-and-dispose from
+  // here: the forest's meshes share geometry with the `useLoader` GLTF cache
+  // (three's `clone()` shares geometry and material references), so disposing
+  // what a scene traverse finds would break the cache for every later mount.
+  // That was a real, separate piece of work per family, and it is now done —
+  // the ocean through `oceanRig`'s disposables registry, the solar system
+  // through its per-site cleanups and two dispose-on-evict texture caches, and
+  // the forest on 2026-09-20.
+  //
+  // What ALSO already helps, for anyone using their normal Chrome rather than a
   // fresh profile: Chrome keeps compiled shader BINARIES in an on-disk cache
-  // keyed by source, independent of any one page's WebGLRenderer. Measured
-  // with a persistent browser profile: the second time the forest's shaders
-  // are ever compiled on a machine — even in a brand new tab, brand new
-  // context, brand new renderer — the same program readback drops from ~2.5s
-  // to ~230ms.
-  const canvasRemountKey = `${seed}-${cameraPosition[1].toFixed(2)}-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
-  const isSceneReady = lastReadyCanvasKey === canvasRemountKey;
+  // keyed by source, independent of any one page's renderer. Measured with a
+  // persistent browser profile: the second time the forest's shaders are ever
+  // compiled on a machine — even in a brand new tab, brand new context, brand
+  // new renderer — the same program readback drops from ~2.5s to ~230ms.
+  //
+  // # What each key carries now
+  //
+  // THE SCENE INSTANCE KEY changes for a new world, a new framing, or any form
+  // edit, and it remounts the scene contents — which is the same teardown the
+  // canvas key used to cause, minus the graphics context.
+  //
+  // THE GRAPHICS HOST KEY changes for one reason only: the renderer itself has
+  // to be a different object. Nothing about a renderer can change without a new
+  // `<Canvas>`, because the `gl` factory is called once per canvas (fiber's
+  // `configure` guards it with `if (!state.gl)`) — so the sample count, the
+  // backend and the renderer class are all fixed at construction. The suffix is
+  // empty for every ordinary choice, which means this key moves for nobody
+  // until a GPU device is actually lost, and that is what turns a device loss
+  // into a recovery.
+  //
+  // What the host no longer re-reads, and who applies it instead: see
+  // `SceneInstanceBridge`, mounted first inside the scene instance below.
+  const graphicsHostKey =
+    `${GRAPHICS_HOST_KEY_PREFIX}${rendererRemountSuffix(rendererDecision)}` +
+    graphicsHostRebuildSuffix(graphicsHostRebuildCount);
+  // THE HOST KEY IS PART OF THE SCENE KEY, and leaving it out was a stale-
+  // readiness bug waiting to happen. A rebuilt host remounts everything inside
+  // it, including `SceneReadySignal` — so if this key did not move, readiness
+  // would still be reporting the frame the DEAD host drew and the veil would
+  // never come back up over the rebuild.
+  const sceneInstanceKey =
+    `${graphicsHostKey}-${seed}-${cameraPosition[1].toFixed(2)}` +
+    `-${cameraPosition[2].toFixed(2)}-${cameraFieldOfView}`;
+  const isSceneReady = lastReadySceneInstanceKey === sceneInstanceKey;
+  // Cleared on every key change, not only filtered by the tag below: the create
+  // page derives its seed from the form inputs, so changing an option and
+  // changing it back returns to the SAME key — and a tag alone would hand the
+  // revisited scene the ratio it was reduced to last time, which the controller
+  // never climbs back from. Set during render, React's pattern for state derived
+  // from a prop change.
+  const [sceneInstanceKeyOfAdaptiveState, setSceneInstanceKeyOfAdaptiveState] = useState(sceneInstanceKey);
+  if (sceneInstanceKeyOfAdaptiveState !== sceneInstanceKey) {
+    setSceneInstanceKeyOfAdaptiveState(sceneInstanceKey);
+    setAdaptivePixelRatio(null);
+  }
+  const canvasDevicePixelRatio =
+    adaptivePixelRatio?.sceneInstanceKey === sceneInstanceKey
+      ? adaptivePixelRatio.pixelRatio
+      : activeDevicePixelRatioRange;
+  // Armed again once the rebuild has been COMMITTED rather than once it has
+  // drawn. React unmounts the failing canvas in the same commit that changes
+  // the key, so its loop is already stopped by the time this runs, and a second
+  // failure after this point belongs to the NEW host — which is exactly the
+  // case the second rebuild in the budget is there for.
+  useEffect(() => {
+    graphicsHostRebuildPendingReference.current = false;
+  }, [graphicsHostKey]);
+  /**
+   * WHETHER THIS FAMILY GETS THE PIPELINE WARM-UP, AND THE FOREST DOES NOT.
+   *
+   * §26 Phase 13's warm-up was reverted on 2026-09-18 because it moved pixels,
+   * with one explanation named and not proven: `compileAsync` advances the node
+   * clock and the post chain's film grain is a function of `time`. **That
+   * explanation is now proven.** `compileWithoutAdvancingTheNodeClock` puts the
+   * clock back, and the universe's two node backends read 0.25 of 255 with the
+   * warm-up — the same number to the digit as without it, against the 0.88 that
+   * got it reverted. The ocean reads 0.31 and 0.02, also unchanged.
+   *
+   * **AND THE FOREST IS EXCLUDED, WHICH ON 2026-09-20 WAS A PIXEL ARGUMENT AND
+   * IS NOW A COST ONE.**
+   *
+   * The reason first written here was that the forest's two node backends moved
+   * from 4.12 to 4.98 of 255 with the warm-up, unexplained. Part of that was
+   * the instrument: `scene-parity` drove its sixty pinned frames without
+   * waiting for the warm-up to settle, and this file's own header says the
+   * canvas holds its frames rather than racing it — a rule the harness, which
+   * owns the frames, was never made to follow. With the wait added the number
+   * reads 4.60 rather than 4.98.
+   *
+   * **But the measurement that settles it is not about pixels at all.** Giving
+   * the forest a warm-up and measuring the first mount again:
+   *
+   *   forest · node · WebGL2   blocked   10524 ms  ->  22485 ms
+   *                            warm-up             ->  TIMED OUT at 10008 ms
+   *   forest · node · WebGPU   to first frame  ~900 ms  ->  7089 ms
+   *
+   * The warm-up does not finish inside its own ceiling on the heaviest family,
+   * and a warm-up that times out is not skipped work — the frames then build
+   * every pipeline again, the old way, so the tab pays for both. Twice the
+   * freeze, on the family that already had the worst one.
+   *
+   * So the exception stands and its price is now known rather than guessed. The
+   * warm-up is not the forest's answer, and looking for one somewhere else is
+   * better than loosening a ratchet for a change that costs 12 seconds.
+   */
+  const warmsUpNodePipelines = rendersWithNodePipeline && !isForestFamilyScene;
+  const isWaitingForNodePipelines = warmsUpNodePipelines && lastWarmedSceneInstanceKey !== sceneInstanceKey;
 
   const introDurationSeconds = CAMERA_INTRO_DURATION_SECONDS_BY_ENTRY_MOTION[entryMotion];
   const titleCardName = entryMotion === "cinematic" ? scene?.sceneName?.trim() : undefined;
@@ -509,17 +823,51 @@ export function UniverseCanvas({
           reportClientRender({
             qualityTier: deviceRenderProfile.tier,
             family: clientRenderFamilyForSceneType(scene?.sceneType),
-            outcome: CLIENT_RENDER_OUTCOME_WEBGL_FAILED
+            outcome: CLIENT_RENDER_OUTCOME_WEBGL_FAILED,
+            // UNKNOWN, and not a guess at what was being built. This boundary
+            // catches a canvas that never got a context or lost the one it
+            // had — so there is no renderer instance to ask, and the one thing
+            // worse than not knowing which backend failed is recording a
+            // plausible answer.
+            graphicsBackend: CLIENT_RENDER_BACKEND_UNKNOWN
           });
         }}
       >
         <div
+          ref={canvasHostReference}
           className={`h-full w-full transition-opacity ease-out ${
             revealWithoutFade ? "duration-0" : "duration-1000"
           } ${isCanvasVisible ? "opacity-100" : "opacity-0"}`}
         >
+          {/* NOT MOUNTED UNTIL THE RENDERER IS DECIDED, and this conditional is
+              the whole of the rollout's safety.
+
+              `rendererDecision.isDecided` is false in exactly one state: the
+              rollout is `where-webgpu-is-real` and `navigator.gpu` has not
+              answered yet. Mounting during that state would build whichever
+              renderer the default happened to be, and a renderer cannot be
+              changed afterwards — the `gl` factory runs once per `<Canvas>`, so
+              correcting it would mean a remount, which is this app's most
+              expensive operation and the one §26 spent its length shortening.
+
+              The wait is one `requestAdapter()`, 1 to 15 ms in Phase 0's
+              numbers and hard-bounded by
+              WEBGPU_ADAPTER_PROBE_TIMEOUT_MILLISECONDS. It is invisible: the
+              wrapper above holds opacity-0 until the scene signals ready, which
+              is seconds away, and the hold layer below is already painted. */}
+          {!rendererDecision.isDecided ? null : (
           <Canvas
-            key={canvasRemountKey}
+            key={graphicsHostKey}
+            // Fiber's pointer handlers go on the box above rather than on the
+            // wrapper fiber would otherwise pick, and the reason is a crash
+            // rather than a preference: see `canvasHostReference`.
+            //
+            // The cast is React 19's typing, not a widening. `useRef<T>(null)`
+            // resolves to the `RefObject<T | null>` overload, and fiber's prop
+            // is `RefObject<HTMLElement>` — the ref IS an `HTMLElement` ref
+            // from the moment React attaches it, and fiber reads `.current`
+            // only from inside `onCreated`, which cannot run before then.
+            eventSource={canvasHostReference as RefObject<HTMLElement>}
             // "never" from the FIRST frame when the parity harness is driving,
             // and that is not the same thing as switching it off once the scene
             // has mounted.
@@ -534,7 +882,18 @@ export function UniverseCanvas({
             // pixels differing, which is the harness failing its own stability
             // gate. As a prop, no frame the scene ever draws is one the harness
             // did not drive.
-            frameloop={parityHarness ? "never" : "always"}
+            // WHY THE FRAMES WAIT. `compileAsync` is the only route to either node
+            // backend's asynchronous pipeline path, and a frame drawn while it is
+            // in flight builds its own pipelines the synchronous way — which is
+            // the cost it exists to remove. So the loop is held until the warm-up
+            // settles, with a ceiling inside `warmUpNodePipelines` so a warm-up
+            // that never finishes becomes an ordinary first mount rather than a
+            // blank canvas.
+            //
+            // The harness's "never" wins over both, and must: it drives its own
+            // clock, and frames started by anything else are frames it did not
+            // pin.
+            frameloop={parityHarness || isWaitingForNodePipelines ? "never" : "always"}
             camera={{ position: cameraPosition, fov: cameraFieldOfView }}
             // The forest (sun through the canopy) and the ocean (a single key
             // light through water) both cast real shadows; universe scenes are
@@ -558,7 +917,7 @@ export function UniverseCanvas({
             shadows={
               deviceRenderProfile.allowsShadows && (isForestFamilyScene || isOceanFamilyScene) ? "percentage" : false
             }
-            dpr={activeDevicePixelRatioRange}
+            dpr={canvasDevicePixelRatio}
             // AgX rolls hot highlights off more gracefully than the default ACES
             // (no neon clipping on lit planets). The ocean is the exception, and
             // it is not a preference: that family's whole grade was designed and
@@ -583,9 +942,9 @@ export function UniverseCanvas({
             // which is what they were reaching for, and the frame-wide curve
             // rolls those values off at the end instead of clipping them.
             gl={
-              parityHarness && parityHarness.renderer !== PARITY_RENDERER_WEBGL
-                ? // The parity harness's second and third renderers, and the
-                  // reason this is a FUNCTION: @react-three/fiber 9.7.0 awaits
+              buildsNodeRenderer(rendererChoice)
+                ? // The node renderer, and the reason this prop is a
+                  // FUNCTION: @react-three/fiber 9.7.0 awaits
                   // the `gl` prop when it is one, so `WebGPURenderer.init()` —
                   // which is async, and which is where the WebGL fallback is
                   // decided — can complete before the first frame. Verified
@@ -596,7 +955,21 @@ export function UniverseCanvas({
                   // of three, ~1 MB, and a static import would put it in the
                   // main bundle of every visitor to serve a harness that only
                   // runs on one machine.
-                  async (canvasProperties: Record<string, unknown>) => {
+                  async (canvasProperties: Record<string, unknown>) =>
+                    // ONE RENDERER PER CANVAS, and the wrapper is not a
+                    // convenience. Fiber's `configure()` decides whether to
+                    // build a renderer from a state snapshot it captured BEFORE
+                    // awaiting this factory, and it re-runs on every render —
+                    // so a re-render while THIS factory is still awaiting its
+                    // dynamic import races a second configure past that check
+                    // and builds a second `WebGPURenderer` on the same
+                    // `<canvas>`. Only one of the two is ever given a size, and
+                    // the driver then rejects every frame the other submits:
+                    // 1124 validation errors in one pass over the create form,
+                    // against a production build. See nodeRendererOwnership.ts,
+                    // which also explains who disposes the thing — the answer
+                    // used to be nobody.
+                    nodeRendererForCanvas(canvasProperties.canvas as HTMLCanvasElement, async () => {
                     // BOTH node modules, not just the renderer's, and this is
                     // the load-bearing half of `shared/nodeMaterials.ts`.
                     //
@@ -613,12 +986,86 @@ export function UniverseCanvas({
                       ...canvasProperties,
                       antialias: true,
                       powerPreference: "high-performance",
-                      forceWebGL: parityHarness.renderer === PARITY_RENDERER_WEBGPU_FORCED_WEBGL,
+                      // `preserveDrawingBuffer` IS NOT PASSED, AND NOT BECAUSE
+                      // IT WAS FORGOTTEN. §18.3(c) asks for a deliberate
+                      // decision about it, and the decision available is
+                      // narrower than the question: **the option does not exist
+                      // on this renderer.** Zero occurrences of the string in
+                      // `three.webgpu.js`, against two in `three.module.js`
+                      // (`:16074` reads it out of the parameters, `:16372`
+                      // hands it to `getContext`), and `WebGPURendererParameters`
+                      // does not declare it — passing it is a typecheck error
+                      // rather than a silent no-op, which is the one piece of
+                      // luck here.
+                      //
+                      // So the two readback sites (§10.3) are on their own,
+                      // and the measurement is in: `node-path-diagnostic.spec.ts`
+                      // samples the canvas the way both of them do, and BOTH
+                      // node backends read back fully transparent — 0 of 256
+                      // samples carrying any alpha, against 256 of 256 on the
+                      // classic renderer. The WebGL2 backend failing too is what
+                      // rules out WebGPU present-time semantics: it is the same
+                      // graphics API as the row that works. `lib/exportImage.ts`
+                      // now refuses rather than downloading a transparent
+                      // rectangle, and `sceneStill.ts` already failed safe. The
+                      // prop is still honoured on the classic path below, which
+                      // is every visitor while the flag is off.
+
+                      // MULTISAMPLING, WHICH PHASE 5 DEFERRED TO HERE. On the
+                      // node renderer `samples` is a CONSTRUCTOR value with no
+                      // setter (`three.webgpu.js:61642`) and `PassNode` sizes
+                      // its target from it, so the node post chain could not
+                      // set its own the way EffectComposer does. This is the
+                      // only place it can be decided.
+                      //
+                      // Keyed on the DISPLAY's density rather than on the
+                      // tier's pixel-ratio ceiling, for the reason
+                      // renderQuality.ts gives at length: samples stop earning
+                      // their cost once the panel is already supersampling. The
+                      // tier is not known yet at construction — the first render
+                      // always carries the high profile — and on the weakest
+                      // tier that means a device whose ratio will be capped at
+                      // 1.5 gets the sample count for its native density, which
+                      // is the CHEAPER one. Erring cheap for the weakest device
+                      // is the right direction.
+                      samples: composerMultisamplingFor(
+                        typeof window === "undefined" ? 1 : window.devicePixelRatio
+                      ),
+                      forceWebGL: forcesWebGLBackend(rendererChoice),
                     });
                     renderer.toneMapping = rendererToneMappingForFamily({ isOceanFamilyScene });
                     await renderer.init();
+                    // THE FIFTH GATE, and the only one `WebGPURenderer` does not
+                    // cover itself. `GPUDevice.lost` stays pending for the
+                    // device's whole life and resolves when the driver takes it
+                    // away; there is no WebGL2 equivalent and nothing throws.
+                    // Recovery is the remount above. See graphicsDeviceLoss.ts.
+                    watchGraphicsDevice(renderer, () => {
+                      setGraphicsDeviceLost(true);
+                    });
+                    // THE ORPHAN CHECK, for a canvas React let go of while this
+                    // factory was awaiting.
+                    //
+                    // Everything above takes time — a dynamic import of a second
+                    // copy of three, `requestAdapter()`, `init()` — and nothing
+                    // stops the `<Canvas>` being unmounted inside that window.
+                    // When it is, fiber renders its `Provider` into a root whose
+                    // container is already detached and calls
+                    // `state.events.connect(divRef.current)` with a ref React has
+                    // nulled, which is the
+                    // "Cannot read properties of null (reading 'addEventListener')"
+                    // this app reports from development. That one is fiber's to
+                    // fix. THIS is ours: `NodeRendererRelease` is the only thing
+                    // that disposes a node renderer, it lives inside the tree, and
+                    // a tree that never mounted never mounts it — so the device
+                    // just built would be owned by nobody.
+                    //
+                    // The scheduled check disposes only if the canvas has actually
+                    // left the document, so the ordinary case — a canvas that is
+                    // fine — costs one timer and one `isConnected` read.
+                    scheduleNodeRendererRelease(canvasProperties.canvas as HTMLCanvasElement);
                     return renderer;
-                  }
+                  })
                 : {
                     preserveDrawingBuffer,
                     powerPreference: "high-performance",
@@ -630,8 +1077,61 @@ export function UniverseCanvas({
           >
             <color attach="background" args={[backgroundColor]} />
             {parityHarness ? <ParityHarnessBridge request={parityHarness} /> : null}
+            {/* Beside the bridge above and NOT inside the scene instance: what
+                it measures is the host's residency across world changes, so it
+                has to outlive every one of them. Unreachable code in any build
+                that does not set NEXT_PUBLIC_PARITY_HARNESS. */}
+            {harnessIsEnabled() ? <GraphicsResidencyProbe /> : null}
+            <ComposedFrameDrawerContext.Provider value={composedFrameDrawerReference}>
+            <ComposedFrameChainPendingContext.Provider value={composedFrameChainPendingReference}>
+            {/* THE DOWNLOAD BUTTON AND EVERY TRANSITION DEPEND ON THIS ON THE
+                NODE PATH. Its canvas reads back empty — 0 of 256 samples
+                carrying alpha AND 0 of 256 carrying colour, on both backends —
+                because `preserveDrawingBuffer` does not exist on
+                `WebGPURendererParameters`, so the still is rendered rather than
+                scraped. Not mounted on the classic path, whose canvas reads
+                back correctly and is what every visitor has while the flag is
+                off. Stage 0 of the graphics upgrade roadmap. */}
+            {rendersWithNodePipeline ? <SceneStillBridge /> : null}
+            {/* THE ONLY THING THAT DISPOSES THE NODE RENDERER. Fiber's own
+                teardown calls `renderLists.dispose()`, `forceContextLoss()` and
+                an XR disconnect, and `WebGPURenderer` has none of the three —
+                so before this mounted, a canvas remount leaked its whole GPU
+                device, and this app remounts per world AND per form edit.
+                Measured at eleven devices requested and zero destroyed across
+                one pass over the create form. Not mounted on the classic path,
+                where `forceContextLoss()` exists and does the job. */}
+            {buildsNodeRenderer(rendererChoice) ? <NodeRendererRelease /> : null}
             <PlanetPositionTrackerContext.Provider value={planetPositionTrackerReference.current}>
             <TerrainHeightSamplerContext.Provider value={terrainHeightSamplerReference.current}>
+            {/* THE SCENE INSTANCE, and the `<Canvas>` above it is now the only
+                thing that outlives one.
+
+                Everything inside is torn down and rebuilt for a new world, a
+                new framing or any form edit — which is the same teardown the
+                canvas key used to cause, minus the graphics context, the GPU
+                device and the two seconds of re-upload that came with them.
+                The fragment is flat with the providers above it on purpose:
+                re-indenting this whole block to wrap it would have made the
+                diff unreadable for a change whose entire content is the key.
+
+                It is a FRAGMENT rather than a component because it must not
+                introduce a scene-graph node. Fiber reconciles JSX children
+                into three objects, and a wrapper with no three counterpart is
+                exactly what a fragment is.
+
+                CameraRig is INSIDE it, not beside it. Its opening move and its
+                OrbitControls instance both belong to one world: a rig carried
+                across would keep the previous world's target, its spherical
+                offset and a spent intro. */}
+            <Fragment key={sceneInstanceKey}>
+              {/* FIRST, and the ordering is load-bearing — see the component. */}
+              <SceneInstanceBridge
+                cameraPosition={cameraPosition}
+                cameraFieldOfView={cameraFieldOfView}
+                toneMapping={rendererToneMappingForFamily({ isOceanFamilyScene })}
+                planetPositionTracker={planetPositionTrackerReference.current}
+              />
               <Suspense fallback={<CanvasLoader />}>
                 <SceneRenderer
                   scene={scene ?? {}}
@@ -692,9 +1192,15 @@ export function UniverseCanvas({
                     postProcessingProfile={deviceRenderProfile.postProcessing}
                   />
                 )}
+                {/* Last inside the boundary on purpose — its effect runs after
+                    its siblings have mounted, and a warm-up over a suspended
+                    tree would compile almost nothing and report success. */}
+                {warmsUpNodePipelines ? (
+                  <NodePipelineWarmUpBridge onSettled={() => setLastWarmedSceneInstanceKey(sceneInstanceKey)} />
+                ) : null}
                 <SceneReadySignal
-                  onSceneReady={() => {
-                    setLastReadyCanvasKey(canvasRemountKey);
+                  onSceneReady={(graphicsBackend) => {
+                    setLastReadySceneInstanceKey(sceneInstanceKey);
                     // Reported here rather than on mount, because a canvas
                     // that mounted and never reached a frame is exactly the
                     // case the failure outcome exists to count — sending
@@ -702,13 +1208,17 @@ export function UniverseCanvas({
                     reportClientRender({
                       qualityTier: deviceRenderProfile.tier,
                       family: clientRenderFamilyForSceneType(scene?.sceneType),
-                      outcome: CLIENT_RENDER_OUTCOME_RENDERED
+                      outcome: CLIENT_RENDER_OUTCOME_RENDERED,
+                      graphicsBackend
                     });
                     onSceneReady?.();
                   }}
                 />
               </Suspense>
-              <AdaptiveResolution isSceneReady={isSceneReady} />
+              <AdaptiveResolution
+                isSceneReady={isSceneReady}
+                onPixelRatioChange={(pixelRatio) => setAdaptivePixelRatio({ sceneInstanceKey, pixelRatio })}
+              />
               <CameraRig
                 selectedPlanetKey={selectedPlanetKey ?? null}
                 minimumDistance={isForestFamilyScene ? FOREST_MINIMUM_CAMERA_DISTANCE : undefined}
@@ -722,9 +1232,13 @@ export function UniverseCanvas({
                 introPhase={introPhase}
                 introPoseSeed={seed}
               />
+            </Fragment>
             </TerrainHeightSamplerContext.Provider>
             </PlanetPositionTrackerContext.Provider>
+            </ComposedFrameChainPendingContext.Provider>
+            </ComposedFrameDrawerContext.Provider>
           </Canvas>
+          )}
         </div>
       </WebGLFailureBoundary>
       {/* The hold before the scene arrives. Deliberately NOT a spinner: a pair

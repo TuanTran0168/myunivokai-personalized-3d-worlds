@@ -6,10 +6,12 @@ import { nodeMaterialModulesFor, type NodeMaterialModules } from "./nodeMaterial
 /**
  * The node modules if this scene is being drawn by a node renderer, else null.
  *
- * Null is the ordinary answer — it is what every visitor gets today — and it
- * means "build the classic material". See `nodeMaterials.ts` for why both
- * implementations exist at once and why this is not read from a module-level
- * cache.
+ * Null means "build the classic material". It USED to be the ordinary answer,
+ * and this comment said so; since the node renderer became the default it is
+ * the rare one — the classic path is now a reference implementation, a
+ * device-loss recovery and the parity harness. See `nodeMaterials.ts` for why
+ * both implementations exist at once and why this is not read from a
+ * module-level cache.
  *
  * A separate file from `nodeMaterials.ts` so that module stays free of React:
  * it is called from `forestModels.ts`, which walks a parsed GLB and is not a

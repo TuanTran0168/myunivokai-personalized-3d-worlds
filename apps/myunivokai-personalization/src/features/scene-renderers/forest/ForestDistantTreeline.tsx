@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useGLTF } from "@react-three/drei";
 import { Vector3 } from "three";
 import type { ForestTerrainConfig } from "@/lib/types";
@@ -51,7 +51,7 @@ export function ForestDistantTreeline({ terrain, terrainHeightSampler }: ForestD
 
   const nodeModules = useNodeMaterialModules();
 
-  const instancedMeshes = useMemo(() => {
+  const treelineInstances = useMemo(() => {
     const variants = gltf?.scene
       ? extractInstancedModelVariants(
           gltf.scene,
@@ -61,7 +61,7 @@ export function ForestDistantTreeline({ terrain, terrainHeightSampler }: ForestD
         )
       : [];
     if (variants.length === 0) {
-      return [];
+      return { instancedMeshes: [], variants };
     }
 
     const innerRadius = treelineRadius * BELT_INNER_FRACTION_OF_TREELINE;
@@ -93,19 +93,39 @@ export function ForestDistantTreeline({ terrain, terrainHeightSampler }: ForestD
 
     // No shadow casting: these are past the sun's shadow-camera extent anyway,
     // and paying for them would double the belt's cost for nothing.
-    return variants.flatMap((variant, variantIndex) =>
-      transformsPerVariant[variantIndex].length > 0
-        ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], {
-            castShadow: false,
-            receiveShadow: false
-          })
-        : []
-    );
+    return {
+      instancedMeshes: variants.flatMap((variant, variantIndex) =>
+        transformsPerVariant[variantIndex].length > 0
+          ? buildStaticInstancedMeshes(variant, transformsPerVariant[variantIndex], {
+              castShadow: false,
+              receiveShadow: false
+            })
+          : []
+      ),
+      variants
+    };
   }, [gltf, nodeModules, placementSeed, terrainHeightSampler, treelineRadius]);
+  /**
+   * Frees the cloned and merged geometry, the foliage materials this build
+   * minted, and the instance buffers — once nothing is drawing them. The GLB's
+   * own geometry and materials belong to drei's process-wide cache and are
+   * deliberately left alone; `UniverseCanvas.tsx:569-577` is the account of
+   * what a forest that frees them does to every later mount.
+   */
+  useEffect(() => {
+    return () => {
+      for (const instancedMesh of treelineInstances.instancedMeshes) {
+        instancedMesh.dispose();
+      }
+      for (const variant of treelineInstances.variants) {
+        variant.dispose();
+      }
+    };
+  }, [treelineInstances]);
 
   return (
     <group>
-      {instancedMeshes.map((mesh, meshIndex) => (
+      {treelineInstances.instancedMeshes.map((mesh, meshIndex) => (
         <primitive key={`distant-tree-${meshIndex}`} object={mesh} />
       ))}
     </group>

@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import {
   BufferAttribute,
   BufferGeometry,
   DataTexture,
   LinearFilter,
+  LinearMipmapLinearFilter,
   RepeatWrapping,
   RGBAFormat,
   Vector2,
@@ -15,12 +16,16 @@ import {
 import { randomFromSeed } from "@/lib/scene";
 import { createWaterOutline, type WaterOutline } from "./forestMath";
 import {
-  applyGerstnerSurfaceDisplacement,
+  applyPrecomputedGerstnerSurfaceDisplacement,
   createSurfaceDisplacement,
+  createSurfaceWaveTimeTerms,
+  surfaceWaveRestPhases,
   waterSurfaceRestGrid,
   waterSurfaceRingCount,
-  waterSurfaceTriangleIndices
+  waterSurfaceTriangleIndices,
+  writeSurfaceWaveTimeTerms
 } from "./forestWaterMath";
+import { applyDataTextureQuality } from "../shared/textureQuality";
 
 // Real-looking water needs FOUR things, and the biggest one is geometry.
 //
@@ -156,7 +161,18 @@ function createRippleNormalTexture(): DataTexture {
   texture.wrapS = RepeatWrapping;
   texture.wrapT = RepeatWrapping;
   texture.magFilter = LinearFilter;
-  texture.minFilter = LinearFilter;
+  // MIPMAPPED, AND IT USED NOT TO BE. A non-mipmap `minFilter` tells three not
+  // to allocate or upload mip levels at all, so this normal map was being
+  // point-sampled from level 0 at every distance — a 256px image tiled once
+  // every RIPPLE_WORLD_TILE_SIZE units, scrolling, feeding a specular
+  // highlight. That is the textbook recipe for the crawling sparkle the pond
+  // and the river had at anything past close range, and the fix is the filter
+  // rather than a bigger texture.
+  texture.minFilter = LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  // Grazing angles are what a water plane is made of, so the same argument as
+  // the forest floor applies here — see shared/textureQuality.ts.
+  applyDataTextureQuality(texture);
   texture.needsUpdate = true;
   return texture;
 }
@@ -184,6 +200,13 @@ type WaterSurfaceMesh = {
   restPositions: Float32Array;
   /** Per-vertex scale on the SIDEWAYS Gerstner shift only; guards against folding. */
   lateralScales: Float32Array;
+  /**
+   * Sine and cosine of every wave's phase at every vertex's REST position,
+   * computed once here so the frame loop needs no trigonometry at all. See the
+   * block above `surfaceWaveRestPhases` for the arithmetic and what it was
+   * costing.
+   */
+  restPhases: Float64Array;
 };
 
 /**
@@ -226,6 +249,7 @@ function buildWaterSurfaceMesh(radius: number, outline: WaterOutline, ringCount:
   }
 
   const indices = waterSurfaceTriangleIndices(ringCount);
+  const restPhases = surfaceWaveRestPhases(restPositions);
   const geometry = new BufferGeometry();
   geometry.setAttribute("position", new BufferAttribute(positions, 3));
   geometry.setAttribute("normal", new BufferAttribute(normals, 3));
@@ -233,7 +257,7 @@ function buildWaterSurfaceMesh(radius: number, outline: WaterOutline, ringCount:
   geometry.setAttribute("color", new BufferAttribute(colors, 3));
   geometry.setIndex(indices);
   geometry.computeBoundingSphere();
-  return { geometry, waveScales, restPositions, lateralScales };
+  return { geometry, waveScales, restPositions, lateralScales, restPhases };
 }
 
 /**
@@ -247,8 +271,11 @@ function displaceWaterSurface(
   waveScales: Float32Array,
   restPositions: Float32Array,
   lateralScales: Float32Array,
+  restPhases: Float64Array,
+  timeTerms: Float64Array,
   elapsedSeconds: number
 ): void {
+  writeSurfaceWaveTimeTerms(timeTerms, elapsedSeconds);
   const positionAttribute = geometry.getAttribute("position") as BufferAttribute;
   const normalAttribute = geometry.getAttribute("normal") as BufferAttribute;
   const positions = positionAttribute.array as Float32Array;
@@ -262,11 +289,11 @@ function displaceWaterSurface(
     const restX = restPositions[vertexIndex * 2];
     const restY = restPositions[vertexIndex * 2 + 1];
 
-    applyGerstnerSurfaceDisplacement(
+    applyPrecomputedGerstnerSurfaceDisplacement(
       displacement,
-      restX,
-      restY,
-      elapsedSeconds,
+      restPhases,
+      timeTerms,
+      vertexIndex,
       waveScales[vertexIndex],
       lateralScales[vertexIndex]
     );
@@ -302,7 +329,7 @@ type ForestPondWaterProps = {
 
 export function ForestPondWater({ radius, tintColor, shapeSeed, reflective = true }: ForestPondWaterProps) {
   const outline = useMemo(() => createWaterOutline(shapeSeed), [shapeSeed]);
-  const { geometry, waveScales, restPositions, lateralScales } = useMemo(
+  const { geometry, waveScales, restPositions, lateralScales, restPhases } = useMemo(
     // A pond does not need a lake's tessellation; scale rings with radius.
     () => buildWaterSurfaceMesh(radius, outline, waterSurfaceRingCount(radius)),
     [outline, radius]
@@ -316,14 +343,41 @@ export function ForestPondWater({ radius, tintColor, shapeSeed, reflective = tru
     texture.needsUpdate = true;
     return texture;
   }, []);
+  /**
+   * The surface geometry and this water's own clone of the shared ripple
+   * image. The clone is a separate `Texture` with its own GPU upload, so it is
+   * owned here; the SHARED one behind it is a module singleton every family
+   * reads and must not be touched — see
+   * `threejs-scene-architecture.md`, "A component that merely uses a cached
+   * texture must not dispose it".
+   */
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+      normalTexture.dispose();
+    };
+  }, [geometry, normalTexture]);
+
   const elapsedSecondsRef = useRef(0);
+  // One buffer for the whole surface's life. Eight sines and eight cosines are
+  // written into it per frame and then read by every vertex — see
+  // `surfaceWaveRestPhases` for why that is all the trigonometry a frame needs.
+  const timeTermsRef = useRef(createSurfaceWaveTimeTerms());
 
   useFrame((_, deltaTimeSeconds) => {
     // Clamped for the same reason the animals' clock is: one huge frame delta
     // after a stall would jump the wave phase and read as a glitch.
     elapsedSecondsRef.current += Math.min(deltaTimeSeconds, 1 / 15);
     const elapsedSeconds = elapsedSecondsRef.current;
-    displaceWaterSurface(geometry, waveScales, restPositions, lateralScales, elapsedSeconds);
+    displaceWaterSurface(
+      geometry,
+      waveScales,
+      restPositions,
+      lateralScales,
+      restPhases,
+      timeTermsRef.current,
+      elapsedSeconds
+    );
     normalTexture.offset.set(elapsedSeconds * PRIMARY_SCROLL_SPEED.x, elapsedSeconds * PRIMARY_SCROLL_SPEED.y);
   });
 
@@ -401,6 +455,13 @@ export function ForestWaterShoreline({
     bandGeometry.computeVertexNormals();
     return bandGeometry;
   }, [bandWidth, outline, radius]);
+  /** The shoreline band, built here and drawn by nothing else. */
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
 
   return (
     <mesh geometry={geometry} position={[0, height, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>

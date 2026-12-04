@@ -1,7 +1,7 @@
 # Memory — what happened
 
 > **Document status:** Historical record
-> **Last source review:** 2026-08-29
+> **Last source review:** 2026-12-04
 
 Records of work that is finished. **Nothing here is a current plan**, and
 treating one as such is the specific mistake this folder exists to prevent.
@@ -14,6 +14,8 @@ actually found. Where the two disagree, these win.
 
 | Document | What it records |
 | --- | --- |
+| [webgpu-persistent-host.md](execution-records/webgpu-persistent-host.md) | Implementing the persistent-device research in its own ranked order. Three contradictions: the persistent host that was ranked "the only lever that makes a RETURN visit free" bought no speed at all, because three refcounts pipelines to render objects and the disposal ranked above it is what releases them; the asynchronous warm-up ranked FIRST measured identical and was reverted; and `RenderPipeline.dispose()` turns out to free only the composite quad's material, leaking eighteen render targets per forest chain. |
+| [forest-arrival-stall.md](execution-records/forest-arrival-stall.md) | Why opening the forest froze for up to 21 s at devicePixelRatio 2. Two contradictions, both in code whose comments said it was harmless: the adaptive controller read a shader compile as a slow GPU and gave resolution away for good, with fiber undoing its steps on every re-render; and the direct frames drawn "to avoid a black canvas" while the post chain loaded compiled 58 of 226 programs for nothing. |
 | [ocean-realism-roadmap.md](execution-records/ocean-realism-roadmap.md) | The ocean roadmap, now closed. Four contradictions: a test's input path was blamed for a bug it never had, an open plan item's premise had been made false by a change two sections above it, three correct camera behaviours composed into a silent zoom loss, and the wreck's bytes were in a texture rather than in its triangles. |
 | [frontend-deferred-work.md](execution-records/frontend-deferred-work.md) | Dynamic family chunks and forest fidelity metrics, both shipped — including what each plan predicted wrongly. Part B's measurement found a real mesh fold on the landmark ponds. |
 | [frontend-refactor-plan.md](execution-records/frontend-refactor-plan.md) | The historical FE refactor sequence. Its checkboxes are stale — several unchecked items already exist in source, so never read its status table as a backlog. |

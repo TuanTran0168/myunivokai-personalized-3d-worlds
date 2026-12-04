@@ -31,6 +31,7 @@ import {
   type SpecialAnimalDefinition,
   type SpecialBirdDefinition
 } from "./forestModels";
+import { applyLoadedModelTextureQuality } from "../shared/textureQuality";
 
 // Real animals: Quaternius' animated GLB pack (deer/fox/wolf play their Walk
 // clip) plus static CC models for boar/rabbit/bird, which fall back to a
@@ -150,11 +151,18 @@ function AnimalModel({ modelKey, walkSpeed, isPausedRef, coatColor, emissiveInte
   const gltf = useGLTF(natureModelUrl(definition));
   const modelRootRef = useRef<Group>(null);
 
-  const clonedScene = useMemo(() => {
-    const cloned = SkeletonUtils.clone(gltf.scene);
+  const clonedModel = useMemo<TintedModelClone>(() => {
+    applyLoadedModelTextureQuality(gltf.scene);
+    const cloned = SkeletonUtils.clone(gltf.scene) as Group;
     const coat = coatColor ? new Color(coatColor) : null;
+    // Empty when there is no coat colour: the traverse below then replaces
+    // nothing and the clone is drawing the cache's own materials.
+    const ownedMaterials: MeshStandardMaterial[] = [];
     cloned.traverse((object) => {
       object.castShadow = true;
+      // An animal that walks under the canopy and stays lit as if in a clearing
+      // is the thing a visitor notices first, because it MOVES between the two.
+      object.receiveShadow = true;
       const mesh = object as Mesh;
       if (!coat || !mesh.isMesh) {
         return;
@@ -173,10 +181,19 @@ function AnimalModel({ modelKey, walkSpeed, isPausedRef, coatColor, emissiveInte
         tinted.emissive = coat.clone();
         tinted.emissiveIntensity = emissiveIntensity;
       }
+      ownedMaterials.push(tinted);
       mesh.material = tinted;
     });
-    return cloned;
+    return { scene: cloned, ownedMaterials };
   }, [coatColor, emissiveIntensity, gltf.scene]);
+  /** Only the tints this component minted; the cache's own materials stay. */
+  useEffect(() => {
+    return () => {
+      for (const material of clonedModel.ownedMaterials) {
+        material.dispose();
+      }
+    };
+  }, [clonedModel]);
 
   const { scale, footOffsetY } = useMemo(
     () => normalizationForObject(gltf.scene, definition.targetHeight),
@@ -207,7 +224,7 @@ function AnimalModel({ modelKey, walkSpeed, isPausedRef, coatColor, emissiveInte
 
   return (
     <group ref={modelRootRef} position={[0, footOffsetY, 0]} scale={scale}>
-      <primitive object={clonedScene} />
+      <primitive object={clonedModel.scene} />
     </group>
   );
 }
@@ -391,8 +408,23 @@ function GroundAnimal({
 
 // Recolors every mesh material of a cloned bird by multiplying a plumage tint
 // (and optional emissive glow for the special birds) into it.
-function tintBirdScene(scene: Group, plumageColor: string, emissiveIntensity: number): Group {
+/**
+ * A cloned model, and the materials the clone MINTED rather than borrowed.
+ *
+ * `SkeletonUtils.clone` and `Object3D.clone` share geometry AND material
+ * references with the source, and the source lives in drei's process-wide GLTF
+ * cache. So the clone owns nothing by default — only the materials a tint
+ * replaced are this component's to free, and freeing anything else breaks every
+ * later mount of that model (`UniverseCanvas.tsx:569-577`).
+ */
+type TintedModelClone = {
+  scene: Group;
+  ownedMaterials: MeshStandardMaterial[];
+};
+
+function tintBirdScene(scene: Group, plumageColor: string, emissiveIntensity: number): TintedModelClone {
   const tint = new Color(plumageColor);
+  const ownedMaterials: MeshStandardMaterial[] = [];
   scene.traverse((object) => {
     const mesh = object as Mesh;
     if (!mesh.isMesh) {
@@ -411,9 +443,10 @@ function tintBirdScene(scene: Group, plumageColor: string, emissiveIntensity: nu
       tintedMaterial.emissive = tint.clone();
       tintedMaterial.emissiveIntensity = emissiveIntensity;
     }
+    ownedMaterials.push(tintedMaterial);
     mesh.material = tintedMaterial;
   });
-  return scene;
+  return { scene, ownedMaterials };
 }
 
 type BirdProps = {
@@ -440,10 +473,18 @@ function Bird({ flockConfig, flockIndex, birdIndex, treelineRadius }: BirdProps)
   const birdDefinition = BIRD_MODEL_DEFINITIONS[flockIndex % BIRD_MODEL_DEFINITIONS.length];
   const plumageTint = BIRD_PLUMAGE_TINTS[birdIndex % BIRD_PLUMAGE_TINTS.length];
   const gltf = useGLTF(natureModelUrl(birdDefinition));
-  const clonedScene = useMemo(
+  const clonedModel = useMemo(
     () => tintBirdScene(SkeletonUtils.clone(gltf.scene) as Group, plumageTint, 0),
     [gltf.scene, plumageTint]
   );
+  /** Only the tints this component minted; the cache's own materials stay. */
+  useEffect(() => {
+    return () => {
+      for (const material of clonedModel.ownedMaterials) {
+        material.dispose();
+      }
+    };
+  }, [clonedModel]);
   const { scale, centerOffset } = useMemo(
     () => normalizationForObject(gltf.scene, birdDefinition.targetHeight, "longestAxis"),
     [birdDefinition.targetHeight, gltf.scene]
@@ -539,7 +580,7 @@ function Bird({ flockConfig, flockIndex, birdIndex, treelineRadius }: BirdProps)
           mixer root avoids double-scaling the centerOffset. */}
       <group ref={modelRootRef}>
         <group scale={scale} position={[-centerOffset[0], -centerOffset[1], -centerOffset[2]]}>
-          <primitive object={clonedScene} />
+          <primitive object={clonedModel.scene} />
         </group>
       </group>
     </group>
@@ -567,10 +608,18 @@ function SpecialBird({ definition, worldSeed, treelineRadius }: SpecialBirdProps
   // Always the hawk (realistic flap) for the special crosser.
   const birdDefinition = BIRD_MODEL_DEFINITIONS[0];
   const gltf = useGLTF(natureModelUrl(birdDefinition));
-  const clonedScene = useMemo(
+  const clonedModel = useMemo(
     () => tintBirdScene(SkeletonUtils.clone(gltf.scene) as Group, definition.plumageColor, definition.emissiveIntensity),
     [definition.emissiveIntensity, definition.plumageColor, gltf.scene]
   );
+  /** Only the tints this component minted; the cache's own materials stay. */
+  useEffect(() => {
+    return () => {
+      for (const material of clonedModel.ownedMaterials) {
+        material.dispose();
+      }
+    };
+  }, [clonedModel]);
   const { scale, centerOffset } = useMemo(
     () => normalizationForObject(gltf.scene, birdDefinition.targetHeight * definition.scale, "longestAxis"),
     [birdDefinition.targetHeight, definition.scale, gltf.scene]
@@ -637,7 +686,7 @@ function SpecialBird({ definition, worldSeed, treelineRadius }: SpecialBirdProps
     <group ref={groupRef}>
       <group ref={modelRootRef}>
         <group scale={scale} position={[-centerOffset[0], -centerOffset[1], -centerOffset[2]]}>
-          <primitive object={clonedScene} />
+          <primitive object={clonedModel.scene} />
         </group>
       </group>
     </group>

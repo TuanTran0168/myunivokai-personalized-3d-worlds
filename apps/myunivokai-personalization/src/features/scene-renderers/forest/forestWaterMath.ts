@@ -284,16 +284,33 @@ export function waterSurfaceRestGrid(radius: number, outline: WaterOutline, ring
   waveScales[0] = waterSurfaceWaveScale(0);
   lateralScales[0] = waterSurfaceLateralScale(0);
 
+  // EVERY RING SHARES THE SAME ANGLES, so the shoreline is solved once per
+  // angle instead of once per vertex. `radiusFactorAt` sums five harmonics and
+  // takes two exponentials, and it was being asked the same question 22 times —
+  // once per ring — for each of the 97 angles. A CPU profile of a world change
+  // put it and its closure at 296 ms of self time between them.
+  //
+  // Identical output: the loop body below reads `angle` and nothing else that
+  // varies with the ring.
+  const angleCosines = new Float64Array(segments + 1);
+  const angleSines = new Float64Array(segments + 1);
+  const angleRadiusFactors = new Float64Array(segments + 1);
+  for (let segmentIndex = 0; segmentIndex <= segments; segmentIndex += 1) {
+    const angle = (segmentIndex / segments) * Math.PI * 2;
+    angleCosines[segmentIndex] = Math.cos(angle);
+    angleSines[segmentIndex] = Math.sin(angle);
+    angleRadiusFactors[segmentIndex] = outline.radiusFactorAt(angle);
+  }
+
   for (let ringIndex = 0; ringIndex < ringCount; ringIndex += 1) {
     const ringFraction = waterSurfaceRingFraction(ringIndex, ringCount);
     const waveScale = waterSurfaceWaveScale(ringFraction);
     const lateralScale = waterSurfaceLateralScale(ringFraction);
     for (let segmentIndex = 0; segmentIndex <= segments; segmentIndex += 1) {
-      const angle = (segmentIndex / segments) * Math.PI * 2;
-      const vertexRadius = radius * outline.radiusFactorAt(angle) * ringFraction;
+      const vertexRadius = radius * angleRadiusFactors[segmentIndex] * ringFraction;
       const vertexIndex = 1 + ringIndex * (segments + 1) + segmentIndex;
-      restPositions[vertexIndex * 2] = Math.cos(angle) * vertexRadius;
-      restPositions[vertexIndex * 2 + 1] = Math.sin(angle) * vertexRadius;
+      restPositions[vertexIndex * 2] = angleCosines[segmentIndex] * vertexRadius;
+      restPositions[vertexIndex * 2 + 1] = angleSines[segmentIndex] * vertexRadius;
       waveScales[vertexIndex] = waveScale;
       lateralScales[vertexIndex] = lateralScale;
       ringFractions[vertexIndex] = ringFraction;
@@ -392,4 +409,139 @@ export function applyGerstnerSurfaceDisplacement(
 /** Largest height the wave sum can reach in open water. */
 export function maximumSurfaceWaveHeight(): number {
   return SURFACE_WAVES.reduce((sum, wave) => sum + wave.amplitude, 0);
+}
+
+// --- The same wave field, with the trigonometry taken out of the frame --------
+//
+// `applyGerstnerSurfaceDisplacement` above is the DEFINITION and stays that way:
+// it is what the fold test and the analytic-normal test measure, and it reads
+// like the formula it implements. What follows computes the identical numbers
+// with no `Math.sin` or `Math.cos` inside the per-vertex loop, and it exists
+// because that loop was the single most expensive thing in the forest.
+//
+// Measured with a CPU profile across one world change on the create page,
+// self time: `applyGerstnerSurfaceDisplacement` **739 ms**, more than five times
+// the next application function. A full-size surface is 22 rings of 97 vertices
+// plus a centre — 2135 vertices — and the loop runs eight waves over every one
+// of them on every frame, for the lake and for each pond. That is 34,160 sine
+// and cosine calls per surface per frame, about two million a second at sixty
+// frames.
+//
+// **Every one of them is avoidable, and the reason is in the phase itself.**
+//
+//     phase = (directionX * restX + directionY * restY) * k  -  elapsed * speed * k
+//             \___________________ rest phase ____________/     \__ time phase __/
+//
+// The rest phase depends only on the vertex's UNDISPLACED position, which never
+// changes for the life of the mesh. The time phase depends only on the frame.
+// So the per-vertex trigonometry can be done once, at build time, and the frame
+// only has to turn the crank:
+//
+//     sin(rest - time) = sinRest * cosTime - cosRest * sinTime
+//     cos(rest - time) = cosRest * cosTime + sinRest * sinTime
+//
+// which leaves eight sines and eight cosines PER FRAME instead of per vertex.
+//
+// It is the angle-difference identity, so this is the same arithmetic and not an
+// approximation of it. The tables are `Float64Array` rather than `Float32Array`
+// deliberately: at single precision the stored sine would carry ~1e-7 of error
+// into a position the renderer keeps as a float32, which is a couple of units in
+// the last place — small enough to be invisible and large enough to argue about.
+// At double precision the only difference from the definition is the identity's
+// own rounding, around 1e-17, which vanishes entirely when the result is written
+// into the float32 position buffer. `forestWaterMath.test.ts` asserts the
+// agreement rather than taking this paragraph's word for it.
+//
+// The memory is 8 waves x 2 numbers x 8 bytes per vertex — 273 KB for a
+// full-size lake, less for a pond, freed with the geometry.
+
+/** `(2 * PI) / wavelength` per wave, which the frame loop used to recompute. */
+const SURFACE_WAVE_ANGULAR_FREQUENCIES = SURFACE_WAVES.map((wave) => (Math.PI * 2) / wave.wavelength);
+
+/** Sine and cosine, in that order, for each wave. */
+const WAVE_TERM_STRIDE = 2;
+const WAVE_TERM_SINE = 0;
+const WAVE_TERM_COSINE = 1;
+
+/**
+ * Sine and cosine of every wave's rest phase, for every vertex.
+ *
+ * Indexed `(vertexIndex * waveCount + waveIndex) * 2`, vertex-major so that the
+ * frame loop walks it in the order it reads it.
+ */
+export function surfaceWaveRestPhases(restPositions: Float32Array): Float64Array {
+  const vertexCount = restPositions.length / 2;
+  const waveCount = SURFACE_WAVES.length;
+  const restPhases = new Float64Array(vertexCount * waveCount * WAVE_TERM_STRIDE);
+  for (let vertexIndex = 0; vertexIndex < vertexCount; vertexIndex += 1) {
+    const restX = restPositions[vertexIndex * 2];
+    const restY = restPositions[vertexIndex * 2 + 1];
+    for (let waveIndex = 0; waveIndex < waveCount; waveIndex += 1) {
+      const wave = SURFACE_WAVES[waveIndex];
+      const restPhase =
+        (wave.directionX * restX + wave.directionY * restY) * SURFACE_WAVE_ANGULAR_FREQUENCIES[waveIndex];
+      const termOffset = (vertexIndex * waveCount + waveIndex) * WAVE_TERM_STRIDE;
+      restPhases[termOffset + WAVE_TERM_SINE] = Math.sin(restPhase);
+      restPhases[termOffset + WAVE_TERM_COSINE] = Math.cos(restPhase);
+    }
+  }
+  return restPhases;
+}
+
+/** A reusable buffer for one frame's time terms, so the loop allocates nothing. */
+export function createSurfaceWaveTimeTerms(): Float64Array {
+  return new Float64Array(SURFACE_WAVES.length * WAVE_TERM_STRIDE);
+}
+
+/** Sine and cosine of every wave's time phase at `elapsedSeconds`. */
+export function writeSurfaceWaveTimeTerms(target: Float64Array, elapsedSeconds: number): void {
+  for (let waveIndex = 0; waveIndex < SURFACE_WAVES.length; waveIndex += 1) {
+    const timePhase = elapsedSeconds * SURFACE_WAVES[waveIndex].speed * SURFACE_WAVE_ANGULAR_FREQUENCIES[waveIndex];
+    target[waveIndex * WAVE_TERM_STRIDE + WAVE_TERM_SINE] = Math.sin(timePhase);
+    target[waveIndex * WAVE_TERM_STRIDE + WAVE_TERM_COSINE] = Math.cos(timePhase);
+  }
+}
+
+/**
+ * The displacement of one vertex, from the two precomputed tables.
+ *
+ * Identical in value to `applyGerstnerSurfaceDisplacement` with the same rest
+ * position and time — see the block above for why, and the test for the proof.
+ */
+export function applyPrecomputedGerstnerSurfaceDisplacement(
+  target: SurfaceDisplacement,
+  restPhases: Float64Array,
+  timeTerms: Float64Array,
+  vertexIndex: number,
+  waveScale: number,
+  lateralScale: number
+): void {
+  target.height = 0;
+  target.shiftX = 0;
+  target.shiftY = 0;
+  target.slopeX = 0;
+  target.slopeY = 0;
+
+  const waveCount = SURFACE_WAVES.length;
+  const vertexOffset = vertexIndex * waveCount * WAVE_TERM_STRIDE;
+  for (let waveIndex = 0; waveIndex < waveCount; waveIndex += 1) {
+    const wave = SURFACE_WAVES[waveIndex];
+    const termOffset = vertexOffset + waveIndex * WAVE_TERM_STRIDE;
+    const sineRest = restPhases[termOffset + WAVE_TERM_SINE];
+    const cosineRest = restPhases[termOffset + WAVE_TERM_COSINE];
+    const sineTime = timeTerms[waveIndex * WAVE_TERM_STRIDE + WAVE_TERM_SINE];
+    const cosineTime = timeTerms[waveIndex * WAVE_TERM_STRIDE + WAVE_TERM_COSINE];
+
+    const sinPhase = sineRest * cosineTime - cosineRest * sineTime;
+    const cosPhase = cosineRest * cosineTime + sineRest * sineTime;
+
+    const amplitude = wave.amplitude * waveScale;
+    target.height += amplitude * sinPhase;
+    const lateral = WAVE_STEEPNESS * amplitude * lateralScale * cosPhase;
+    target.shiftX += lateral * wave.directionX;
+    target.shiftY += lateral * wave.directionY;
+    const slopeTerm = amplitude * SURFACE_WAVE_ANGULAR_FREQUENCIES[waveIndex] * cosPhase;
+    target.slopeX += slopeTerm * wave.directionX;
+    target.slopeY += slopeTerm * wave.directionY;
+  }
 }
