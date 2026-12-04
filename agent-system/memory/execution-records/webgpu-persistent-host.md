@@ -137,10 +137,15 @@ the click "does nothing": the previous world stays on screen under the new
 world's labels. Neither existing assertion in `world-change-cost.spec.ts` (renderers
 built, forest residency) moved, which is why the present counter was added.
 
-A side observation from the same run, not acted on: the forest holds
-**32 programs keyed `[1,,rgba8unorm,depth24plus]`** — compiled only for the
-capture target's render-target state, a second copy of most of the scene paid
-for one still per world change.
+A side observation from the same run: the forest holds **32 programs keyed
+`[1,,rgba8unorm,depth24plus]`**. This was first recorded here as programs
+compiled only for the capture target. **That was wrong.** The key is the SHADOW
+pass: `ShadowNode.setupRenderTarget` (`ShadowNode.js:396-403`, 0.185.1) builds
+its map with `builder.createRenderTarget()`, which defaults to a 1-sample RGBA8
+colour attachment, and attaches a `DepthTexture`. The capture's own key is
+`[1,srgb-linear,rgba8unorm,depth24plus]` and holds one or two programs, the
+output quad. A direct open of the larger `nature-world` fixture (134 drawable
+objects, 49 of them skinned) holds 96 shadow programs out of 226.
 
 ---
 
@@ -258,9 +263,9 @@ lets go of most of its own.
 ## What is still open
 
 - The corruption behind the refused frame. Four attempts, no reproduction.
-- The capture's own 32 forest programs under `[1,,rgba8unorm,depth24plus]`
-  (see "What it cost"). Whether the capture can reuse the frame's own state
-  instead of compiling a second one is unmeasured.
+- The forest's shadow pass compiles a program per caster (32 on the create
+  page fixture, 96 on `nature-world`), on top of the scene pass's own. Whether
+  casters can share programs is unmeasured.
 - The residual 40 pipelines and 33.7 MB per round trip — **now with a lead.** The breakdown added on
   2026-09-21 shows the second forest holding **161 shader programs against the first forest's 120**,
   for the same world. Ocean holds 49 and universe 95, so roughly 41 of the universe's programs are
