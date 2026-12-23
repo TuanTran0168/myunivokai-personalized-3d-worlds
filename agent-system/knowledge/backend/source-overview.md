@@ -57,8 +57,11 @@ free tier has an inbound target to cold-start against; they are declared as
 instances of one service overlap during a deploy and share it, so it is opened
 with `consumer.Open` and never with a bare `PullSubscribe`: nats.go deletes a
 consumer that `PullSubscribe` created when that subscription ends, which left
-the new instance answering queries and receiving no commands. If a consumer is
-missing anyway, the consume loop creates it again after `NATS_RETRY_DELAY`.
+the new instance answering queries and receiving no commands. `Open` also
+applies the settings in code to a consumer that already exists, so a new filter
+subject or a changed `NATS_ACK_WAIT` takes effect at the next start. If a
+consumer is missing anyway, the consume loop creates it again after
+`NATS_RETRY_DELAY`.
 
 ## Shared contracts
 

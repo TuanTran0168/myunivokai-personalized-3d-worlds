@@ -77,9 +77,9 @@ func openDurable(t *testing.T, jetStream nats.JetStreamContext) *Durable {
 	return durable
 }
 
-func assertReceivesOneMessage(t *testing.T, jetStream nats.JetStreamContext, durable *Durable) {
+func assertReceivesOneMessage(t *testing.T, jetStream nats.JetStreamContext, durable *Durable, subject string) {
 	t.Helper()
-	if _, err := jetStream.Publish(testSubject, []byte("{}")); err != nil {
+	if _, err := jetStream.Publish(subject, []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
 	messages, err := durable.Subscription.Fetch(1, nats.MaxWait(testFetchWait))
@@ -107,7 +107,7 @@ func TestStoppingTheOldInstanceLeavesTheConsumerToTheNewOne(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertReceivesOneMessage(t, newJetStream, newInstance)
+	assertReceivesOneMessage(t, newJetStream, newInstance, testSubject)
 }
 
 // The first deploy of this package replaces instances that still delete the
@@ -127,7 +127,7 @@ func TestRestoreBringsBackADeletedConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertReceivesOneMessage(t, jetStream, durable)
+	assertReceivesOneMessage(t, jetStream, durable, testSubject)
 }
 
 func TestRestoreStopsWaitingWhenTheServiceStops(t *testing.T) {
@@ -144,13 +144,54 @@ func TestRestoreStopsWaitingWhenTheServiceStops(t *testing.T) {
 	}
 }
 
-func TestOpenRefusesAConsumerWithOtherSettings(t *testing.T) {
+// Adding a world family is exactly this change, and JetStream reports nothing
+// when it does not arrive.
+func TestOpenAppliesChangedSettingsToAnExistingConsumer(t *testing.T) {
+	const addedSubject = "commands.added"
 	_, jetStream := connect(t, startJetStream(t))
-	openDurable(t, jetStream)
-	otherConfiguration := testConfiguration()
-	otherConfiguration.AckWait = 2 * time.Minute
-	if _, err := Open(jetStream, testStreamName, otherConfiguration); !errors.Is(err, nats.ErrConsumerNameAlreadyInUse) {
-		t.Fatalf("error = %v, want %v", err, nats.ErrConsumerNameAlreadyInUse)
+	configuration := testConfiguration()
+	configuration.FilterSubject = ""
+	configuration.FilterSubjects = []string{testSubject, "commands.other"}
+	if _, err := Open(jetStream, testStreamName, configuration); err != nil {
+		t.Fatal(err)
+	}
+	configuration.FilterSubjects = append(configuration.FilterSubjects, addedSubject)
+	configuration.MaxDeliver = -1
+	configuration.AckWait = 2 * time.Minute
+	durable, err := Open(jetStream, testStreamName, configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertReceivesOneMessage(t, jetStream, durable, addedSubject)
+	information, err := jetStream.ConsumerInfo(testStreamName, testDurableName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if information.Config.MaxDeliver != -1 || information.Config.AckWait != 2*time.Minute {
+		t.Fatalf("settings were not applied: %+v", information.Config)
+	}
+}
+
+func TestRestoreLeavesTheSettingsOfAnExistingConsumerAlone(t *testing.T) {
+	_, jetStream := connect(t, startJetStream(t))
+	oldInstance := openDurable(t, jetStream)
+	newConfiguration := testConfiguration()
+	newConfiguration.AckWait = 2 * time.Minute
+	if _, err := Open(jetStream, testStreamName, newConfiguration); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := oldInstance.Restore(context.Background(), testRestoreWait); err != nil {
+		t.Fatal(err)
+	}
+
+	information, err := jetStream.ConsumerInfo(testStreamName, testDurableName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if information.Config.AckWait != newConfiguration.AckWait {
+		t.Fatalf("ack wait = %s, want %s", information.Config.AckWait, newConfiguration.AckWait)
 	}
 }
 
@@ -164,5 +205,5 @@ func TestOpenBindsAConsumerWithSeveralFilterSubjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertReceivesOneMessage(t, jetStream, durable)
+	assertReceivesOneMessage(t, jetStream, durable, testSubject)
 }

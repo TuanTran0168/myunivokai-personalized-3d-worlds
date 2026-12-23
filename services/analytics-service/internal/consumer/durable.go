@@ -14,11 +14,16 @@ package consumer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/nats-io/nats.go"
 )
+
+// restoreRequestTimeout bounds the request itself, because a connection that is
+// down never answers it and a context without a deadline would wait for ever.
+const restoreRequestTimeout = 5 * time.Second
 
 // Durable is one process's pull subscription to a shared durable consumer.
 type Durable struct {
@@ -29,12 +34,16 @@ type Durable struct {
 	configuration nats.ConsumerConfig
 }
 
-// Open creates the consumer if the stream does not have it yet, and binds to
-// it. An existing consumer whose settings disagree is an error, not an update.
+// Open creates the consumer, or brings an existing one to the settings given,
+// and binds to it.
+//
+// The update is what lets a changed setting take effect. The consumer is never
+// deleted any more, so without it a subject added to FilterSubjects would be
+// ignored for ever, with nothing logged and that subject's messages undelivered.
 func Open(jetStream nats.JetStreamContext, streamName string, configuration nats.ConsumerConfig) (*Durable, error) {
 	durable := &Durable{jetStream: jetStream, streamName: streamName, configuration: configuration}
-	if err := durable.ensureExists(); err != nil {
-		return nil, err
+	if _, err := jetStream.UpdateConsumer(streamName, &durable.configuration); err != nil {
+		return nil, fmt.Errorf("create or update consumer %s: %w", configuration.Durable, err)
 	}
 	// The subject is repeated because the library compares it with the
 	// consumer's filter. It is empty for a consumer with several filters.
@@ -53,18 +62,21 @@ func Open(jetStream nats.JetStreamContext, streamName string, configuration nats
 // Something can still delete it: an operator, or an instance running a version
 // from before this package. The existing subscription keeps working afterwards,
 // because it addresses the consumer by name.
+//
+// It never updates one that exists. During a deploy that would let the old
+// instance put its own settings back over the new one's.
 func (durable *Durable) Restore(ctx context.Context, wait time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return nil
 	case <-time.After(wait):
-		return durable.ensureExists()
 	}
-}
-
-func (durable *Durable) ensureExists() error {
-	if _, err := durable.jetStream.AddConsumer(durable.streamName, &durable.configuration); err != nil {
-		return fmt.Errorf("ensure consumer %s: %w", durable.configuration.Durable, err)
+	requestContext, cancel := context.WithTimeout(ctx, restoreRequestTimeout)
+	defer cancel()
+	_, err := durable.jetStream.AddConsumer(durable.streamName, &durable.configuration, nats.Context(requestContext))
+	// The name is in use by a consumer with other settings, so it exists.
+	if err == nil || errors.Is(err, nats.ErrConsumerNameAlreadyInUse) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("restore consumer %s: %w", durable.configuration.Durable, err)
 }
