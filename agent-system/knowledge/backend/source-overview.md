@@ -364,6 +364,15 @@ error: `ErrInvalidWorldClaimCommand` is `Term()`ed, everything else nacked. The
 gateway also refuses to publish an unapplicable one, including when the fault is
 its own — a verified token whose subject is not an account id is a 500 there.
 
+**The generate consumer has a limit, and its terminal handler does not.** It
+retries until the failure is recorded, on the one goroutine that reads generate
+commands, so a command that can never be recorded stops every create behind it.
+Two things keep that from happening: `WorldInput.Validate` refuses U+0000, the
+one character that is legal JSON and that Postgres cannot store, before anything
+is published; and a Postgres data exception (SQLSTATE class 22) is reported as
+`ErrInvalidGenerateCommand`, which is `Term()`ed. An outage still retries. A new
+free-text field on `WorldInput` has to be added to `validateStorableText`.
+
 Only `dna-service` is woken. The gateway owns the only waker and cannot know
 which families were used; the family claim commands wait in
 `MYUNIVOKAI_COMMANDS` until each service next runs. The bound that leaves is the
