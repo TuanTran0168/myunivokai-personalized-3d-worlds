@@ -1,7 +1,7 @@
 # Forest arrival stall on the node renderer — execution record
 
 > **Document status:** Historical record
-> **Last source review:** 2026-12-23
+> **Last source review:** 2026-12-24
 
 The round that followed the owner's report "forest cực kì đơ lag" ("the forest
 is extremely frozen and laggy") on `fix/fe/webgpu-runtime-stability`, after the
@@ -412,3 +412,86 @@ final code has no multi-second gap.
 - **Single dark texels in the ambient occlusion of the lake.** The normals there
   are smooth and nothing transparent writes them, so they come from the occlusion
   pass itself. They were there before this change. The cause is not known.
+
+---
+
+# Fourth round, 2026-12-24 — what the direct-open forest spends a frame on
+
+On `fix/fe/forest-frame-cost`, stacked on `fix/fe/forest-snow-black`.
+
+## Contradiction 5 — the cost is per pixel, not per triangle
+
+### What was predicted
+
+The scene submits 6.5 million triangles a frame and three culls an instanced mesh
+as a whole, never per instance. So the plan was to cull the trees behind the
+camera.
+
+### What was measured
+
+Production build, RTX 4060 Laptop, 2880x1800, milliseconds of GPU per frame from
+timestamp queries. Halving the pixel ratio took the frame from 12.4 to 5.5 ms with
+the same triangles. The work is in the pixels:
+
+| Pass | ms |
+|---|---|
+| Scene, 4 samples | 7.3-7.8 |
+| Ambient occlusion, half resolution | 2.1 |
+| Shadow map | 1.4-1.5 |
+| Everything else | about 0.9 |
+
+Hiding the alpha-tested foliage took 3.4 ms off the scene pass: leaf cards being
+lit and then covered by nearer leaf cards.
+
+### What replaced it
+
+`foliageDepthPrepass.ts`: the near canopy is drawn into depth first by a material
+that only reads the leaf's alpha, so the lit shader runs for the nearest card only.
+
+### Result
+
+| | Before | After |
+|---|---|---|
+| Scene pass, same page, switched on and off | 7.3-7.6 ms | 5.8-6.0 ms |
+| Whole frame, same runs | 11.8-12.3 ms | 10.3-10.5 ms |
+| Direct open standing still, 3 runs | 65.0 / 63.6 / 62.7 fps | 72.8 / 71.1 / 70.2 fps |
+| Canvas once orbiting, 3 runs | 2520, 2520, 2160 wide | 2520, 2520, 2520 wide |
+
+The picture is the same. With the clock held still, on and off differ by 18-26 of
+5.2 million pixels and by at most 2 of 255, as much as two captures of the same
+state differ. That is three camera angles; with the other tree species in the
+fixture, two more angles differ by 3 values and by 0.
+
+On the real GPU, 76 of 76 browser specs pass, and the create page still presents
+166-167 frames a second after every world change.
+
+**It does not finish the job.** The canvas still gives back one step in an orbit.
+The heaviest direction costs 12.2 ms with the prepass, and on this 165 Hz display
+a frame over 12.1 ms waits for a third refresh, which is 55 fps.
+
+## Tried and rejected
+
+- **Trunks, ground, plain or distant belt in the prepass too**, in several orders:
+  no further gain.
+- **Sorting instances near to far:** no gain.
+- **An 8-bit normal attachment:** no gain, 10.4 ms against 10.0-10.6 ms.
+- **A two-channel normal attachment** looked 1.2 ms cheaper. It was not: its
+  pipelines for blended materials failed validation, so those objects were missing.
+  Anyone repeating this has to read the console, not only the timer.
+
+## A trap in the timer
+
+three never clears `timestampQueryPool.timestamps`, so summing it averages in every
+earlier frame. The first two experiments of this round were diluted that way and
+were thrown out. Clear the map before each read.
+
+## What is still open after the fourth round
+
+Each of these would change the picture, so none was done:
+
+- **The birch canopy is blended rather than cut out** (`tree-birch-1.glb`, 66 instances, 10,806
+  triangles each, `alphaTest` 0 with depth writes on): 0.60 ms. Its fully
+  transparent texels also write depth, so they hide leaves behind them.
+- **The lake surface:** 0.54 ms.
+- **Ambient occlusion and the shadow map:** 2.1 and 1.4 ms, not examined.
+- The single dark texels in the lake's occlusion, from the third round.
