@@ -317,18 +317,98 @@ What did run on the final code:
 
 ## What is still open after the second round
 
-- **The canvas still drops from 2880x1800 to 2520x1575 on some direct forest
-  opens**, about 35-40 s in, long after the arrival. The round above reported no
-  drop in any run; that did not hold. The direct-open forest settles at about
-  65-71 fps, close to the adaptive controller's 60 fps threshold. It was seen
-  with this change and, in one traced run, without it. A three-times comparison
-  meant to settle it was void: a game was using the same GPU from partway
-  through.
+- **The canvas still drops from 2880x1800 on a direct forest open**, long after
+  the arrival. Answered in the third round below: the scene is too heavy at DPR 2.
 - **Snow is drawn black on the node renderer**, before and after this change.
-  The particle quads carry no `normal` attribute and are drawn into the pass
-  whose normals feed the ambient occlusion. That link is read from the source,
-  not measured.
+  Fixed in the third round below, which also corrects the cause guessed here at
+  first: a missing `normal` attribute.
 - three r187 carries both #34287 and the #34609 fix, and shares InstancedMesh
   programs. It still does not compile shadow or post passes asynchronously. The
   upgrade also changes bloom and ambient occlusion output, so it needs the
   owner's eye.
+
+---
+
+# Third round, 2026-12-23 — black snow, and the measurement that was owed
+
+On `fix/fe/forest-snow-black`, from `staging` at `8bbb194`.
+
+## Contradiction 4 — the normals belong to the surface whose depth is there
+
+### What was predicted
+
+`NodePostEffects.tsx`, above the scene pass, as of `8bbb194`:
+
+> GTAO needs depth AND normals, and a multiple-render-target pass is the only way
+> to get the normals without drawing the scene twice
+
+True, and it left out that the two have to describe the same surface. The second
+round then guessed that the flakes were black because their quads carry no
+`normal` attribute. That was wrong too.
+
+### What was found
+
+The chain was made to show one attachment at a time, on the winter forest of the
+create page:
+
+| Attachment | A snowflake is |
+|---|---|
+| Scene colour | white, as intended |
+| Normal | a black hole |
+| Ambient occlusion | the same black hole |
+
+- An MRT output with no blend mode is written **unblended**. A transparent draw
+  with `depthWrite: false` replaced the normal and left the depth of whatever
+  was behind it.
+- A flake's normal is a normalised zero. three derives it from how the view
+  position changes across the quad, and `PointsNodeMaterial` gives all four
+  corners the same view position. An ordinary `Sprite` has no `normal` attribute
+  either and gets a valid normal, which is what rules the attribute out.
+- The halo around each lantern had been doing the same with a valid normal: a
+  rectangle of wrong normals over the trees behind it. Nobody had reported it.
+
+### What replaced it
+
+`occlusionNormalOutput.ts`: a transparent draw that leaves no depth leaves no
+normal. That covers snow, rain, clouds, halos, light shafts and fireflies
+without touching any of them.
+
+### Tried and rejected
+
+- **Giving the flakes a `normal` attribute.** It would hide the black and keep
+  the foreign normal.
+- **Multiplying the normal by zero.** Not a number times zero is not a number.
+- **A material's own `mrtNode`.** three takes the blend mode from the pass's MRT,
+  not from the merged one, so it would still be written unblended.
+
+### Result
+
+Snow is white and the occlusion behind the halo is back, on the dev server and
+the production build. On the real GPU, 24 of 24 `webgpu` specs pass, and the
+create page presents 165-167 frames a second after every world change, as before.
+
+## The canvas drop, measured on an idle GPU
+
+Three direct forest opens, production, DPR 2, nothing else on the GPU:
+
+| Run | Standing still, 2880x1800 | Canvas once orbiting | Longest gap on arrival |
+|---|---|---|---|
+| 1 | 65.0 fps | 2520x1575 | 273 ms |
+| 2 | 63.6 fps | 2520x1575 | 430 ms |
+| 3 | 62.7 fps | 2160x1350 | 321 ms |
+
+**It drops every time.** The adaptive controller is right: the median frame is
+18 ms standing still, so this scene does not hold 60 fps at full resolution. It is
+not the arrival, and it is not a misread stall. The first round's "2880x1800
+throughout every run" does not hold.
+
+The arrival column also settles what the second round could not re-measure: the
+final code has no multi-second gap.
+
+## What is still open after the third round
+
+- **Making the direct-open forest cheaper at DPR 2**, so that it keeps its
+  resolution. The create page's forest is lighter and stays at 2880x1800.
+- **Single dark texels in the ambient occlusion of the lake.** The normals there
+  are smooth and nothing transparent writes them, so they come from the occlusion
+  pass itself. They were there before this change. The cause is not known.
