@@ -53,6 +53,13 @@ Core NATS queue responders. They each bind a bare `/healthz` port so Render's
 free tier has an inbound target to cold-start against; they are declared as
 `type: web` in `render.yaml` for that reason, not because they serve an API.
 
+**A durable consumer belongs to the stream, not to the process reading it.** Two
+instances of one service overlap during a deploy and share it, so it is opened
+with `consumer.Open` and never with a bare `PullSubscribe`: nats.go deletes a
+consumer that `PullSubscribe` created when that subscription ends, which left
+the new instance answering queries and receiving no commands. If a consumer is
+missing anyway, the consume loop creates it again after `NATS_RETRY_DELAY`.
+
 ## Shared contracts
 
 `contracts/go` is a small Go module used by every backend module. NATS messages
