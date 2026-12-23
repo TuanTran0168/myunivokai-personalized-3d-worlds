@@ -65,10 +65,7 @@ func (store *PostgresStore) EnsureJob(ctx context.Context, envelope contracts.En
 	// the two still has an owner recorded where the claim looks for it.
 	if err := transaction.QueryRow(ctx, `INSERT INTO profiles (raw_input, owner_account_id, anonymous_id) VALUES ($1,$2,$3) RETURNING id::text`,
 		inputJSON, envelope.Data.OwnerAccountID, envelope.Data.AnonymousID).Scan(&profileID); err != nil {
-		if isDataException(err) {
-			return JobRecord{}, fmt.Errorf("%w: %w", ErrUnstorableInput, err)
-		}
-		return JobRecord{}, err
+		return JobRecord{}, mapUnstorableInput(err)
 	}
 	job := contracts.Job{JobID: envelope.JobID, Family: envelope.Data.Family, Status: contracts.JobStatusQueued, ProfileID: profileID}
 	if err := transaction.QueryRow(ctx, `INSERT INTO generation_jobs (job_id, family, profile_id, status)
@@ -533,7 +530,10 @@ func isUniqueViolation(err error) bool {
 	return errors.As(err, &postgresError) && postgresError.Code == postgresUniqueViolationCode
 }
 
-func isDataException(err error) bool {
+func mapUnstorableInput(err error) error {
 	var postgresError *pgconn.PgError
-	return errors.As(err, &postgresError) && strings.HasPrefix(postgresError.Code, postgresDataExceptionClass)
+	if errors.As(err, &postgresError) && strings.HasPrefix(postgresError.Code, postgresDataExceptionClass) {
+		return fmt.Errorf("%w: %w", ErrUnstorableInput, err)
+	}
+	return err
 }

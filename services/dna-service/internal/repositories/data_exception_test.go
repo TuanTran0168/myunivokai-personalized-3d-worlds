@@ -26,8 +26,12 @@ func TestOnlyADataExceptionIsPermanent(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			if actual := isDataException(testCase.err); actual != testCase.expected {
-				t.Fatalf("isDataException = %t, want %t", actual, testCase.expected)
+			mappedError := mapUnstorableInput(testCase.err)
+			if actual := errors.Is(mappedError, ErrUnstorableInput); actual != testCase.expected {
+				t.Fatalf("unstorable = %t, want %t", actual, testCase.expected)
+			}
+			if !errors.Is(mappedError, testCase.err) {
+				t.Fatalf("mapped error %v lost its cause", mappedError)
 			}
 		})
 	}
