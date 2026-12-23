@@ -1,7 +1,7 @@
 # Forest arrival stall on the node renderer — execution record
 
 > **Document status:** Historical record
-> **Last source review:** 2026-12-04
+> **Last source review:** 2026-12-23
 
 The round that followed the owner's report "forest cực kì đơ lag" ("the forest
 is extremely frozen and laggy") on `fix/fe/webgpu-runtime-stability`, after the
@@ -213,3 +213,122 @@ passed. Nothing in this change reaches the classic path at DPR 1.
   after the change, which proves nothing. The upstream fix (#34287) is in r186,
   whose GTAO regression (#34598) blacks out the forest at DPR < 2. Only r187+
   carries both fixes.
+
+---
+
+# Second round, 2026-12-23 — the pipelines themselves
+
+On `fix/fe/forest-arrival-smoothness`, after the owner asked for the rest of the
+lag to go. The round above left a 3.6-5 s stall and named two levers: sharing
+the shadow pass's programs, and three's asynchronous warm-up. **Neither was the
+answer.** The stall was about which thread compiled, not about how many programs
+there were.
+
+## Contradiction 3 — "three 0.185.1 offers no way to build them earlier"
+
+### What was predicted
+
+`nodePipelineWarmUp.ts`, about the shadow and post passes that `compileAsync`
+does not reach, as of `f640e77`:
+
+> Those pipelines are built on the first frame that draws them, and three
+> 0.185.1 offers no way to build them earlier.
+
+True, and read as "so they must block". They must not.
+
+### What was measured
+
+A Chrome trace of a direct forest open, same setup as above:
+
+- The page issued **116 `createRenderPipeline` calls in one frame**. They cost
+  the page 37 ms.
+- The GPU process's main thread then spent **about 8 s** (under tracing) in
+  `APICreateRenderPipeline` → `ShaderModuleD3D12::Compile` →
+  `CompileShaderDXC`. That thread also presents every frame of the browser,
+  which is why the loader froze too and why a CPU profile of the page showed
+  almost nothing.
+
+`createRenderPipelineAsync` compiles on worker threads instead. three only uses
+it when `createRenderPipeline( renderObject, promises )` receives an array, and
+`render()` passes null. An ordinary frame already skips a draw whose pipeline is
+not ready, so supplying the array is enough, and it reaches every pass.
+
+### What replaced it
+
+`arrivalPipelineCompilation.ts`, for every family, on the WebGPU backend, from
+the mount until the scene reports ready:
+
+1. Pipelines are requested asynchronously.
+2. A frame stops making first draws after 8 ms, so the node graph and WGSL of
+   the whole scene are no longer built in one task.
+3. Frustum culling is lifted, so an object behind the camera has its pipeline
+   before the camera turns to it.
+4. The scene is ready when a frame asked for nothing new and nothing is pending,
+   or after 10 s.
+
+PMREM and cube-camera targets are drawn once. A skipped draw there never comes
+back, so they keep the blocking call.
+
+### Result
+
+Production, DPR 2, real GPU. One run per column, so treat small differences as
+noise. "1 only" is step 1 without steps 2 and 3.
+
+```txt
+longest gap between frames      before     1 only     all
+direct forest open              5454 ms    891 ms     576 ms
+create page -> Forest           2830 ms    515 ms     115 ms
+Forest, second visit            1309 ms    539 ms      73 ms
+create page -> Universe          746 ms    188 ms      91 ms
+create page -> Ocean             194 ms    212 ms     212 ms
+worst frame orbiting forest   261-273 ms 218-273 ms  24-30 ms
+
+direct open, total frozen       7545 ms   2090 ms     764 ms
+loader, create page -> Forest    5.3 s      3.0 s     3.3 s
+```
+
+- The 576 ms gap is the page starting, before any canvas exists.
+- The ocean's 212 ms gap contains no graphics call. It is not this problem.
+- Before, the direct open revealed the scene and then froze for 5.2-6.3 s in
+  full view. After, the largest gap following the reveal was 73-85 ms.
+
+These figures predate one last fix, to the clock of the 10 s ceiling (below). It
+only acts when that ceiling is reached, but the frame gaps were **not measured
+again after it**: a game was holding the GPU at 97-100 %.
+
+What did run on the final code:
+- Type check, lint, 1165 unit tests.
+- `webgpu` project on the real GPU: 24 passed. `world-change-cost`,
+  `renderer-lifetime` and `graphics-host-recovery` go through the new arrival.
+  The still specs do not: they use the parity harness, which excludes it.
+- `desktop` project on SwiftShader: 11 passed, 1 failed. `scene-still-capture`,
+  forest-world on webgl, times out at 300 s waiting for the canvas to be stable.
+  It failed twice here and **fails identically on `f640e77`**, so it is not this
+  change. The round above called it a one-off because its rerun passed.
+
+### Tried and rejected
+
+- **Replacing `_handleObjectFunction`**, the seam `compileAsync` swaps.
+  `_renderScene` reassigns it at the start of every render, so the replacement
+  would never run. The hook is on `_renderObjectDirect`.
+- **Counting the 10 s ceiling from the mount.** On a slow connection the model
+  downloads alone would use it up, and the scene would be shown with everything
+  still to compile. It counts from the first frame that could ask for a pipeline.
+
+## What is still open after the second round
+
+- **The canvas still drops from 2880x1800 to 2520x1575 on some direct forest
+  opens**, about 35-40 s in, long after the arrival. The round above reported no
+  drop in any run; that did not hold. The direct-open forest settles at about
+  65-71 fps, close to the adaptive controller's 60 fps threshold. It was seen
+  with this change and, in one traced run, without it. A three-times comparison
+  meant to settle it was void: a game was using the same GPU from partway
+  through.
+- **Snow is drawn black on the node renderer**, before and after this change.
+  The particle quads carry no `normal` attribute and are drawn into the pass
+  whose normals feed the ambient occlusion. That link is read from the source,
+  not measured.
+- three r187 carries both #34287 and the #34609 fix, and shares InstancedMesh
+  programs. It still does not compile shadow or post passes asynchronously. The
+  upgrade also changes bloom and ambient occlusion output, so it needs the
+  owner's eye.
