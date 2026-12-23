@@ -10,6 +10,7 @@ import (
 
 	contracts "github.com/myunivokai/myunivokai/contracts/go"
 	"github.com/myunivokai/myunivokai/services/dna-service/internal/config"
+	"github.com/myunivokai/myunivokai/services/dna-service/internal/consumer"
 	"github.com/myunivokai/myunivokai/services/dna-service/internal/handlers"
 	"github.com/myunivokai/myunivokai/services/dna-service/internal/repositories"
 	"github.com/myunivokai/myunivokai/services/dna-service/internal/services"
@@ -18,11 +19,12 @@ import (
 )
 
 const (
-	dnaGenerateDurableName   = "dna-generate-v1"
-	dnaWorldClaimDurableName = "dna-world-claim-v1"
-	dnaResultsDurableName    = "dna-family-results-v1"
-	dnaGenerateMessageStage  = ":dna-generate"
-	requestQueueName         = "dna-service-v1"
+	dnaGenerateDurableName    = "dna-generate-v1"
+	dnaWorldClaimDurableName  = "dna-world-claim-v1"
+	dnaResultsDurableName     = "dna-family-results-v1"
+	dnaGenerateMessageStage   = ":dna-generate"
+	requestQueueName          = "dna-service-v1"
+	consumerMaximumAckPending = 1000
 )
 
 type Runtime struct {
@@ -63,65 +65,61 @@ func NewRuntime(serviceConfig config.Config, store repositories.Store, generatio
 }
 
 func (runtime *Runtime) Run(ctx context.Context) error {
-	generateSubscription, err := runtime.jetStream.PullSubscribe(
-		contracts.GenerateDNACommandSubject,
-		dnaGenerateDurableName,
-		nats.BindStream(contracts.CommandsStream),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
-		nats.MaxDeliver(runtime.config.ConsumerMaximumDeliveries),
-		nats.MaxAckPending(1000),
-	)
+	generateConsumer, err := consumer.Open(runtime.jetStream, contracts.CommandsStream, nats.ConsumerConfig{
+		Durable:       dnaGenerateDurableName,
+		FilterSubject: contracts.GenerateDNACommandSubject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       runtime.config.ConsumerAckWait,
+		MaxDeliver:    runtime.config.ConsumerMaximumDeliveries,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		return fmt.Errorf("subscribe dna commands: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, generateSubscription)
+	runtime.subscriptions = append(runtime.subscriptions, generateConsumer.Subscription)
 	// Its own durable rather than a second filter on the generate consumer.
 	// MYUNIVOKAI_COMMANDS is a WorkQueue stream, so one subject may be served
 	// by exactly one consumer, and a claim retrying behind a slow AI call
 	// would be a claim waiting on something it has nothing to do with.
-	claimSubscription, err := runtime.jetStream.PullSubscribe(
-		contracts.ClaimDNAWorldsCommandSubject,
-		dnaWorldClaimDurableName,
-		nats.BindStream(contracts.CommandsStream),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
+	claimConsumer, err := consumer.Open(runtime.jetStream, contracts.CommandsStream, nats.ConsumerConfig{
+		Durable:       dnaWorldClaimDurableName,
+		FilterSubject: contracts.ClaimDNAWorldsCommandSubject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       runtime.config.ConsumerAckWait,
 		// Unlimited deliveries, unlike the generate consumer's bounded count.
 		// A claim has no visitor waiting and no failed state to record, so
 		// there is nowhere for a terminal failure to be reported to - and a
 		// claim that gave up would leave a person's worlds anonymous for ever
 		// with nothing anywhere saying so. It is idempotent, so retrying until
 		// the database answers is safe.
-		nats.MaxDeliver(-1),
-		nats.MaxAckPending(1000),
-	)
+		MaxDeliver:    -1,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		runtime.unsubscribeAll()
 		return fmt.Errorf("subscribe dna world claims: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, claimSubscription)
-	resultsSubscription, err := runtime.jetStream.PullSubscribe(
-		"",
-		dnaResultsDurableName,
-		nats.BindStream(contracts.EventsStream),
-		nats.ConsumerFilterSubjects(
+	runtime.subscriptions = append(runtime.subscriptions, claimConsumer.Subscription)
+	resultsConsumer, err := consumer.Open(runtime.jetStream, contracts.EventsStream, nats.ConsumerConfig{
+		Durable:   dnaResultsDurableName,
+		AckPolicy: nats.AckExplicitPolicy,
+		FilterSubjects: []string{
 			contracts.UniverseCompletedEventSubject,
 			contracts.UniverseFailedEventSubject,
 			contracts.NatureCompletedEventSubject,
 			contracts.NatureFailedEventSubject,
 			contracts.OceanCompletedEventSubject,
 			contracts.OceanFailedEventSubject,
-		),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
-		nats.MaxDeliver(-1),
-		nats.MaxAckPending(1000),
-	)
+		},
+		AckWait:       runtime.config.ConsumerAckWait,
+		MaxDeliver:    -1,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		runtime.unsubscribeAll()
 		return fmt.Errorf("subscribe family events: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, resultsSubscription)
+	runtime.subscriptions = append(runtime.subscriptions, resultsConsumer.Subscription)
 	jobQuerySubscription, err := runtime.connection.QueueSubscribe(contracts.DNAJobGetQuerySubject, requestQueueName, runtime.loggedQuery(runtime.natsHandler.HandleJobQuery))
 	if err != nil {
 		runtime.unsubscribeAll()
@@ -142,9 +140,9 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 		return fmt.Errorf("flush DNA subscriptions: %w", err)
 	}
 	runtime.waitGroup.Add(4)
-	go runtime.consume(ctx, generateSubscription, runtime.natsHandler.HandleGenerate, runtime.handleTerminalGenerationFailure)
-	go runtime.consume(ctx, claimSubscription, runtime.natsHandler.HandleWorldClaim, nil)
-	go runtime.consume(ctx, resultsSubscription, runtime.natsHandler.HandleFamilyResult, nil)
+	go runtime.consume(ctx, generateConsumer, runtime.natsHandler.HandleGenerate, runtime.handleTerminalGenerationFailure)
+	go runtime.consume(ctx, claimConsumer, runtime.natsHandler.HandleWorldClaim, nil)
+	go runtime.consume(ctx, resultsConsumer, runtime.natsHandler.HandleFamilyResult, nil)
 	go runtime.publishOutbox(ctx)
 	return nil
 }
@@ -165,7 +163,7 @@ func (runtime *Runtime) unsubscribeAll() {
 
 func (runtime *Runtime) consume(
 	ctx context.Context,
-	subscription *nats.Subscription,
+	durableConsumer *consumer.Durable,
 	handler func(context.Context, *nats.Msg) error,
 	terminalHandler func(context.Context, *nats.Msg),
 ) {
@@ -176,12 +174,15 @@ func (runtime *Runtime) consume(
 			return
 		default:
 		}
-		messages, err := subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
+		messages, err := durableConsumer.Subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
 		if err != nil {
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
 			log.Error().Err(err).Msg("fetch NATS message")
+			if restoreError := durableConsumer.Restore(ctx, runtime.config.ConsumerRetryDelay); restoreError != nil {
+				log.Error().Err(restoreError).Msg("restore NATS consumer")
+			}
 			continue
 		}
 		for _, message := range messages {

@@ -9,6 +9,7 @@ import (
 
 	contracts "github.com/myunivokai/myunivokai/contracts/go"
 	"github.com/myunivokai/myunivokai/services/analytics-service/internal/config"
+	"github.com/myunivokai/myunivokai/services/analytics-service/internal/consumer"
 	"github.com/myunivokai/myunivokai/services/analytics-service/internal/handlers"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog/log"
@@ -84,19 +85,18 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	// that cannot be written is a transient database problem, and dropping
 	// the event would leave the read model permanently wrong with nothing to
 	// replay from once the 7-day retention window passes.
-	eventsSubscription, err := runtime.jetStream.PullSubscribe(
-		eventsFilterSubject,
-		eventsDurableName,
-		nats.BindStream(contracts.EventsStream),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
-		nats.MaxDeliver(-1),
-		nats.MaxAckPending(consumerMaximumAckPending),
-	)
+	eventsConsumer, err := consumer.Open(runtime.jetStream, contracts.EventsStream, nats.ConsumerConfig{
+		Durable:       eventsDurableName,
+		FilterSubject: eventsFilterSubject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       runtime.config.ConsumerAckWait,
+		MaxDeliver:    -1,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		return fmt.Errorf("subscribe analytics events: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, eventsSubscription)
+	runtime.subscriptions = append(runtime.subscriptions, eventsConsumer.Subscription)
 
 	queryBindings := []queryBinding{
 		{subject: contracts.AnalyticsOverviewGetQuerySubject, handler: runtime.natsHandler.HandleOverviewQuery},
@@ -120,7 +120,7 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 		return fmt.Errorf("flush analytics subscriptions: %w", err)
 	}
 	runtime.waitGroup.Add(1)
-	go runtime.consumeEvents(ctx, eventsSubscription)
+	go runtime.consumeEvents(ctx, eventsConsumer)
 	return nil
 }
 
@@ -138,7 +138,7 @@ func (runtime *Runtime) unsubscribeAll() {
 	runtime.subscriptions = nil
 }
 
-func (runtime *Runtime) consumeEvents(ctx context.Context, subscription *nats.Subscription) {
+func (runtime *Runtime) consumeEvents(ctx context.Context, durableConsumer *consumer.Durable) {
 	defer runtime.waitGroup.Done()
 	for {
 		select {
@@ -146,12 +146,15 @@ func (runtime *Runtime) consumeEvents(ctx context.Context, subscription *nats.Su
 			return
 		default:
 		}
-		messages, err := subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
+		messages, err := durableConsumer.Subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
 		if err != nil {
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
 			log.Error().Err(err).Msg("fetch analytics events")
+			if restoreError := durableConsumer.Restore(ctx, runtime.config.ConsumerRetryDelay); restoreError != nil {
+				log.Error().Err(restoreError).Msg("restore NATS consumer")
+			}
 			continue
 		}
 		for _, message := range messages {
