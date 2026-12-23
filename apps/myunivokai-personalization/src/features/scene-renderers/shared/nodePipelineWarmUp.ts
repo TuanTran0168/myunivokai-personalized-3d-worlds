@@ -104,6 +104,12 @@ import { isNodeRenderer } from "./nodeMaterials";
  * deprecated since r181, with `render()` synchronous. Those pipelines are built
  * on the first frame that draws them, and three 0.185.1 offers no way to build
  * them earlier.
+ *
+ * **It does offer a way not to BLOCK on them**, found 2026-12-23: a frame skips
+ * whatever has no pipeline yet, so the arriving frames can create theirs
+ * asynchronously and reach every pass. That is `arrivalPipelineCompilation.ts`,
+ * and on the WebGPU backend it runs instead of this file. This one is left with
+ * the WebGL2 backend and the parity harness.
  */
 
 /**

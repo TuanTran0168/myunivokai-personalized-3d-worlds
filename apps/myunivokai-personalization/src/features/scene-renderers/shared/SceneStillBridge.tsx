@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 import { useThree } from "@react-three/fiber";
+import { arrivalPipelineCompilationOf } from "./arrivalPipelineCompilation";
 import { isNodeRenderer, loadedNodeMaterialModules } from "./nodeMaterials";
 import {
   RGBA_BYTES_PER_PIXEL,
@@ -130,6 +131,11 @@ export function SceneStillBridge() {
       // `ComposedFrameChainPendingContext` exists to avoid. Every caller already
       // treats null as "cut rather than warp" or "export failed".
       if (composedFrameChainPending.current) {
+        return null;
+      }
+      // While the scene is arriving, a draw skips every object whose pipeline is
+      // still compiling. That still would be a picture with holes in it.
+      if (arrivalPipelineCompilationOf(renderer)) {
         return null;
       }
       nodeRenderer.getDrawingBufferSize(drawingBufferSize);

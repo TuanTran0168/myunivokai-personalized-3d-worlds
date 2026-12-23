@@ -77,6 +77,11 @@ import {
   scheduleNodeRendererRelease
 } from "@/features/scene-renderers/shared/nodeRendererOwnership";
 import { NodePipelineWarmUpBridge } from "@/features/scene-renderers/shared/NodePipelineWarmUpBridge";
+import { ArrivalPipelineCompilationBridge } from "@/features/scene-renderers/shared/ArrivalPipelineCompilationBridge";
+import {
+  arrivalPipelineCompilationOf,
+  hasArrivalPipelineCompilationSettled
+} from "@/features/scene-renderers/shared/arrivalPipelineCompilation";
 import { SceneInstanceBridge } from "@/features/scene-renderers/shared/SceneInstanceBridge";
 import { PlanetPositionTrackerContext } from "@/features/scene-renderers/shared/PlanetPositionTracker";
 import { TerrainHeightSamplerContext, type TerrainHeightSampler } from "@/features/scene-renderers/shared/TerrainHeightSampler";
@@ -246,14 +251,36 @@ function SceneReadySignal({ onSceneReady }: { onSceneReady: (graphicsBackend: Cl
   // not ready yet — see `ComposedFrameChainPendingContext` for the 58 programs
   // that waiting saves and the veil it keeps up meanwhile.
   const composedFrameChainPending = useComposedFrameChainPending();
-  useFrame(() => {
-    if (composedFrameChainPending.current) {
+  const incompleteDrawCountReference = useRef<number | null>(null);
+  const waitingForPipelinesSinceReference = useRef<number | null>(null);
+  useFrame(({ scene }) => {
+    if (hasSignaledReference.current || composedFrameChainPending.current) {
       return;
     }
-    if (!hasSignaledReference.current) {
-      hasSignaledReference.current = true;
-      onSceneReady(clientRenderBackendOf(renderer));
+    // On the WebGPU backend an arriving scene draws only the objects whose
+    // pipelines exist, so it is ready when none is missing — see
+    // `arrivalPipelineCompilation.ts`. Closed BEFORE the signal: the arrival
+    // capture runs from it, and refuses a scene that is still arriving.
+    const pipelineCompilation = arrivalPipelineCompilationOf(renderer);
+    if (pipelineCompilation) {
+      const incompleteDrawCountAtPreviousFrame = incompleteDrawCountReference.current;
+      incompleteDrawCountReference.current = pipelineCompilation.incompleteDrawCount;
+      waitingForPipelinesSinceReference.current ??= performance.now();
+      if (
+        !hasArrivalPipelineCompilationSettled(
+          pipelineCompilation,
+          incompleteDrawCountAtPreviousFrame,
+          performance.now() - waitingForPipelinesSinceReference.current
+        )
+      ) {
+        pipelineCompilation.prepareObjectsOutOfView(scene);
+        pipelineCompilation.beginFrame();
+        return;
+      }
+      pipelineCompilation.end();
     }
+    hasSignaledReference.current = true;
+    onSceneReady(clientRenderBackendOf(renderer));
   });
   return null;
 }
@@ -788,6 +815,12 @@ export function UniverseCanvas({
    * every pipeline again, the old way, so the tab pays for both. Twice the
    * freeze, on the family that already had the worst one.
    *
+   * Both rows are `compileAsync` against three's blocking frames. On the WebGPU
+   * backend neither is what a visitor gets any more, for ANY family: the arriving
+   * frames create their own pipelines asynchronously
+   * (`arrivalPipelineCompilation.ts`) and this warm-up reports itself skipped.
+   * What it still decides is the WebGL2 backend and the parity harness.
+   *
    * So the exception stands and its price is now known rather than guessed. The
    * warm-up is not the forest's answer, and looking for one somewhere else is
    * better than loosening a ratchet for a change that costs 12 seconds.
@@ -1132,6 +1165,9 @@ export function UniverseCanvas({
                 toneMapping={rendererToneMappingForFamily({ isOceanFamilyScene })}
                 planetPositionTracker={planetPositionTrackerReference.current}
               />
+              {/* Not under the parity harness: it pins every frame it draws, and
+                  a pinned frame has to be complete rather than still arriving. */}
+              {rendersWithNodePipeline && !parityHarness ? <ArrivalPipelineCompilationBridge /> : null}
               <Suspense fallback={<CanvasLoader />}>
                 <SceneRenderer
                   scene={scene ?? {}}
