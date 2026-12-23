@@ -11,6 +11,11 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
+// ErrUnstorableInput marks an input the database will refuse on every attempt,
+// as distinct from a database that did not answer this time. A caller that
+// retries until the write succeeds has to know which one it is holding.
+var ErrUnstorableInput = errors.New("input cannot be stored")
+
 type JobRecord struct {
 	Job     contracts.Job
 	Input   contracts.WorldInput

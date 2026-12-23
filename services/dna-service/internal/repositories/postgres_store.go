@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -15,10 +16,13 @@ import (
 
 const (
 	postgresUniqueViolationCode = "23505"
-	dnaVersionNumberOne         = 1
-	composeMessageIDSuffix      = ":compose"
-	dnaGeneratedMessageSuffix   = ":dna-generated"
-	dnaFailedMessageSuffix      = ":dna-failed"
+	// Class 22 is every "data exception": the value itself is wrong, so the
+	// same statement with the same value fails for ever.
+	postgresDataExceptionClass = "22"
+	dnaVersionNumberOne        = 1
+	composeMessageIDSuffix     = ":compose"
+	dnaGeneratedMessageSuffix  = ":dna-generated"
+	dnaFailedMessageSuffix     = ":dna-failed"
 	// The family claim messages are keyed on the claim's own correlation id
 	// and the family, NOT on the anonymous id. A JetStream redelivery carries
 	// the same correlation id and so dedupes; a genuinely new claim request
@@ -61,6 +65,9 @@ func (store *PostgresStore) EnsureJob(ctx context.Context, envelope contracts.En
 	// the two still has an owner recorded where the claim looks for it.
 	if err := transaction.QueryRow(ctx, `INSERT INTO profiles (raw_input, owner_account_id, anonymous_id) VALUES ($1,$2,$3) RETURNING id::text`,
 		inputJSON, envelope.Data.OwnerAccountID, envelope.Data.AnonymousID).Scan(&profileID); err != nil {
+		if isDataException(err) {
+			return JobRecord{}, fmt.Errorf("%w: %w", ErrUnstorableInput, err)
+		}
 		return JobRecord{}, err
 	}
 	job := contracts.Job{JobID: envelope.JobID, Family: envelope.Data.Family, Status: contracts.JobStatusQueued, ProfileID: profileID}
@@ -524,4 +531,9 @@ func mapNotFound(err error) error {
 func isUniqueViolation(err error) bool {
 	var postgresError *pgconn.PgError
 	return errors.As(err, &postgresError) && postgresError.Code == postgresUniqueViolationCode
+}
+
+func isDataException(err error) bool {
+	var postgresError *pgconn.PgError
+	return errors.As(err, &postgresError) && strings.HasPrefix(postgresError.Code, postgresDataExceptionClass)
 }
