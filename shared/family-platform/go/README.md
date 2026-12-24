@@ -62,6 +62,7 @@ on the standard library, an external library, or `contracts/go`.
 | Package | Holds | Notes |
 | --- | --- | --- |
 | `config` | `Config`, `Load`, `Validate` | `Load` takes the family, and derives the `PUBLIC_WEB_URL` default from it. The family is a parameter and not an environment variable because which family a process is cannot be configured — it is decided by which binary is running |
+| `consumer` | `Open`, `Restore` | A JetStream durable that survives the process reading it. `dna-service` and `analytics-service` are not families, so each keeps its own copy in `internal/consumer`: a fix here has to be made there too |
 | `db` | `Connect`, `Migrate` | Each family still owns its own database and its own migration files; only how they are reached is shared |
 | `ownership` | `MutationPermitted`, `ReadPermitted`, `DeletionPermitted` and the two sentinel errors | The rules with **no database in them**. The SQL that loads the owner `FOR UPDATE` stayed in each service, and the package doc says why |
 

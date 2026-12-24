@@ -211,3 +211,22 @@ func requestingAccountIDFromSentPayload(t *testing.T, brokerClient *fakeBroker, 
 	}
 	return decoded.RequestingAccountID
 }
+
+// The input is legal JSON of a legal length that Postgres refuses to store.
+// Accepting it answered 202 for a world that could never exist, so it has to
+// be refused here, before anything is published.
+func TestACreatePostgresCannotStoreIsRefusedBeforeItIsPublished(t *testing.T) {
+	brokerClient := &fakeBroker{}
+	router := NewRouter(testGatewayConfig(), brokerClient, newFakeEdgeStore(), nil, nil)
+	requestBody := strings.Replace(validWorldInputJSON(), "Build a meaningful", `Build a\u0000meaningful`, 1)
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/universe/worlds", strings.NewReader(requestBody)))
+
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"goal"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if brokerClient.publishedEnvelope.JobID != "" {
+		t.Fatal("a create that cannot be stored was still published")
+	}
+}

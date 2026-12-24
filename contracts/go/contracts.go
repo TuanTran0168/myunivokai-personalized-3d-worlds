@@ -110,6 +110,9 @@ const (
 	maximumMeaningCharacters   = 180
 	minimumScore               = 0
 	maximumScore               = 100
+
+	unstorableCharacter        = "\x00"
+	unstorableCharacterMessage = "Text contains a character that cannot be saved."
 )
 
 var hexadecimalColorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
@@ -367,6 +370,7 @@ func (input WorldInput) Validate(family WorldFamily) []ValidationDetail {
 	if !WorldStyleAllowedForFamily(family, normalizedInput.PreferredWorldStyle) {
 		details = append(details, ValidationDetail{Field: "preferredWorldStyle", Message: "World style is not supported for this world family."})
 	}
+	details = append(details, normalizedInput.validateStorableText()...)
 	return details
 }
 
@@ -424,6 +428,34 @@ func (input WorldInput) ValidateAsCreationDefaults(family WorldFamily) []Validat
 	// generate time would be finding out on the wrong screen.
 	if normalizedInput.PreferredWorldStyle != "" && !WorldStyleAllowedForFamily(family, normalizedInput.PreferredWorldStyle) {
 		details = append(details, ValidationDetail{Field: "preferredWorldStyle", Message: "World style is not supported for this world family."})
+	}
+	details = append(details, normalizedInput.validateStorableText()...)
+	return details
+}
+
+// validateStorableText refuses the one character that is legal JSON and that
+// Postgres cannot store: U+0000, in a TEXT column or inside a JSONB document.
+//
+// It has to be refused here, before the command is published. Past this point
+// the visitor already holds a 202, and the insert fails the same way on every
+// delivery. Only the free-text fields are listed, because the mood, the style
+// and the colours are each held to a vocabulary that has no such character.
+func (input WorldInput) validateStorableText() []ValidationDetail {
+	var details []ValidationDetail
+	refuseUnstorable := func(fieldName, value string) {
+		if strings.Contains(value, unstorableCharacter) {
+			details = append(details, ValidationDetail{Field: fieldName, Message: unstorableCharacterMessage})
+		}
+	}
+	refuseUnstorable("nickname", input.Nickname)
+	refuseUnstorable("role", input.Role)
+	refuseUnstorable("goal", input.Goal)
+	refuseUnstorable("challenge", input.Challenge)
+	for interestIndex, interest := range input.Interests {
+		refuseUnstorable(fmt.Sprintf("interests.%d", interestIndex), interest)
+	}
+	for traitIndex, trait := range input.Traits {
+		refuseUnstorable(fmt.Sprintf("traits.%d", traitIndex), trait)
 	}
 	return details
 }

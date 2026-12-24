@@ -13,14 +13,16 @@ import (
 	"github.com/myunivokai/myunivokai/services/ocean-service/internal/repositories"
 	"github.com/myunivokai/myunivokai/services/ocean-service/internal/services"
 	"github.com/myunivokai/myunivokai/shared/family-platform/go/config"
+	"github.com/myunivokai/myunivokai/shared/family-platform/go/consumer"
 	"github.com/nats-io/nats.go"
 	"github.com/rs/zerolog/log"
 )
 
 const (
-	composeDurableName    = "ocean-compose-v1"
-	worldClaimDurableName = "ocean-world-claim-v1"
-	queryQueueName        = "ocean-service-v1"
+	composeDurableName        = "ocean-compose-v1"
+	worldClaimDurableName     = "ocean-world-claim-v1"
+	queryQueueName            = "ocean-service-v1"
+	consumerMaximumAckPending = 1000
 )
 
 type queryBinding struct {
@@ -66,40 +68,38 @@ func NewRuntime(serviceConfig config.Config, store repositories.Store, worldServ
 }
 
 func (runtime *Runtime) Run(ctx context.Context) error {
-	composeSubscription, err := runtime.jetStream.PullSubscribe(
-		contracts.ComposeOceanCommandSubject,
-		composeDurableName,
-		nats.BindStream(contracts.CommandsStream),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
-		nats.MaxDeliver(runtime.config.ConsumerMaximumDeliveries),
-		nats.MaxAckPending(1000),
-	)
+	composeConsumer, err := consumer.Open(runtime.jetStream, contracts.CommandsStream, nats.ConsumerConfig{
+		Durable:       composeDurableName,
+		FilterSubject: contracts.ComposeOceanCommandSubject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       runtime.config.ConsumerAckWait,
+		MaxDeliver:    runtime.config.ConsumerMaximumDeliveries,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		return fmt.Errorf("subscribe ocean commands: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, composeSubscription)
+	runtime.subscriptions = append(runtime.subscriptions, composeConsumer.Subscription)
 	// Its own durable, not a second filter on the compose consumer:
 	// MYUNIVOKAI_COMMANDS is a WorkQueue stream, so one subject is served by
 	// exactly one consumer, and a claim queued behind a composition would wait
 	// on work it has nothing to do with.
-	claimSubscription, err := runtime.jetStream.PullSubscribe(
-		contracts.ClaimOceanWorldsCommandSubject,
-		worldClaimDurableName,
-		nats.BindStream(contracts.CommandsStream),
-		nats.ManualAck(),
-		nats.AckWait(runtime.config.ConsumerAckWait),
+	claimConsumer, err := consumer.Open(runtime.jetStream, contracts.CommandsStream, nats.ConsumerConfig{
+		Durable:       worldClaimDurableName,
+		FilterSubject: contracts.ClaimOceanWorldsCommandSubject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       runtime.config.ConsumerAckWait,
 		// Unbounded, unlike the compose consumer. A composition that keeps
 		// failing has a job to mark failed and a visitor to tell; a claim has
 		// neither, so giving up would silently cost somebody their worlds.
-		nats.MaxDeliver(-1),
-		nats.MaxAckPending(1000),
-	)
+		MaxDeliver:    -1,
+		MaxAckPending: consumerMaximumAckPending,
+	})
 	if err != nil {
 		runtime.unsubscribeAll()
 		return fmt.Errorf("subscribe ocean world claims: %w", err)
 	}
-	runtime.subscriptions = append(runtime.subscriptions, claimSubscription)
+	runtime.subscriptions = append(runtime.subscriptions, claimConsumer.Subscription)
 	queryBindings := []queryBinding{
 		{subject: contracts.OceanWorldListQuerySubject, handler: runtime.natsHandler.HandleWorldListQuery},
 		{subject: contracts.OceanWorldGetQuerySubject, handler: runtime.natsHandler.HandleWorldGetQuery},
@@ -123,8 +123,8 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 		return fmt.Errorf("flush ocean subscriptions: %w", err)
 	}
 	runtime.waitGroup.Add(3)
-	go runtime.consumeCompositions(ctx, composeSubscription)
-	go runtime.consumeWorldClaims(ctx, claimSubscription)
+	go runtime.consumeCompositions(ctx, composeConsumer)
+	go runtime.consumeWorldClaims(ctx, claimConsumer)
 	go runtime.publishOutbox(ctx)
 	return nil
 }
@@ -143,7 +143,7 @@ func (runtime *Runtime) unsubscribeAll() {
 	runtime.subscriptions = nil
 }
 
-func (runtime *Runtime) consumeCompositions(ctx context.Context, subscription *nats.Subscription) {
+func (runtime *Runtime) consumeCompositions(ctx context.Context, durableConsumer *consumer.Durable) {
 	defer runtime.waitGroup.Done()
 	for {
 		select {
@@ -151,12 +151,15 @@ func (runtime *Runtime) consumeCompositions(ctx context.Context, subscription *n
 			return
 		default:
 		}
-		messages, err := subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
+		messages, err := durableConsumer.Subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
 		if err != nil {
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
 			log.Error().Err(err).Msg("fetch ocean composition")
+			if restoreError := durableConsumer.Restore(ctx, runtime.config.ConsumerRetryDelay); restoreError != nil {
+				log.Error().Err(restoreError).Msg("restore NATS consumer")
+			}
 			continue
 		}
 		for _, message := range messages {
@@ -188,7 +191,7 @@ func (runtime *Runtime) consumeCompositions(ctx context.Context, subscription *n
 // many times must publish a failure event so the visitor's job stops saying
 // "processing", while a claim must never stop retrying. Folding them together
 // would mean a nil terminal handler standing in for that whole argument.
-func (runtime *Runtime) consumeWorldClaims(ctx context.Context, subscription *nats.Subscription) {
+func (runtime *Runtime) consumeWorldClaims(ctx context.Context, durableConsumer *consumer.Durable) {
 	defer runtime.waitGroup.Done()
 	for {
 		select {
@@ -196,12 +199,15 @@ func (runtime *Runtime) consumeWorldClaims(ctx context.Context, subscription *na
 			return
 		default:
 		}
-		messages, err := subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
+		messages, err := durableConsumer.Subscription.Fetch(runtime.config.ConsumerFetchBatchSize, nats.MaxWait(runtime.config.ConsumerFetchMaximumWait))
 		if err != nil {
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
 			log.Error().Err(err).Msg("fetch ocean world claim")
+			if restoreError := durableConsumer.Restore(ctx, runtime.config.ConsumerRetryDelay); restoreError != nil {
+				log.Error().Err(restoreError).Msg("restore NATS consumer")
+			}
 			continue
 		}
 		for _, message := range messages {

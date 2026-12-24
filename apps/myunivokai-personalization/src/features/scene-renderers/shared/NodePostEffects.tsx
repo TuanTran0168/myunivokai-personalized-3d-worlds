@@ -25,6 +25,7 @@ import {
 } from "./postEffectsTuning";
 import { DEFAULT_FAMILY_TONE_MAPPING, toneMappingNodeFunctionNameFor } from "./sceneToneMapping";
 import { shouldComputeAmbientOcclusionAtHalfResolution } from "./renderQuality";
+import { buildSceneOutputsForOcclusion } from "./occlusionNormalOutput";
 
 /**
  * THE POST CHAIN WITHOUT `postprocessing`, WHICH IS §26 PHASE 5.
@@ -367,8 +368,6 @@ export function NodePostEffects({
         dot,
         float,
         mix,
-        mrt,
-        output,
         pass,
         screenUV,
         smoothstep,
@@ -377,7 +376,6 @@ export function NodePostEffects({
         step,
         time,
         toneMappingExposure,
-        normalView,
         vec2,
         vec3,
         vec4
@@ -389,7 +387,8 @@ export function NodePostEffects({
       // built exactly this way.
       const scenePass = pass(scene, camera);
       nodesHoldingRenderTargets.push(scenePass);
-      scenePass.setMRT(mrt({ output, normal: normalView }));
+      // Not a bare `normalView`: see `occlusionNormalOutput.ts` for the black snow.
+      scenePass.setMRT(buildSceneOutputsForOcclusion({ webgpu: threeWebgpu, tsl }));
       // MULTISAMPLING IS NOT SET HERE, AND THAT IS A DIVERGENCE RATHER THAN AN
       // OVERSIGHT. `PassNode` sizes its target from `renderer.samples`, which on
       // the node renderer is a getter over a value fixed in the CONSTRUCTOR

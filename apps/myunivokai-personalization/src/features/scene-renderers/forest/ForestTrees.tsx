@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef } from "react";
-import { useFrame } from "@react-three/fiber";
+import { useFrame, useThree } from "@react-three/fiber";
 import { useGLTF } from "@react-three/drei";
 import { Color, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
 import type { ForestSeasonConfig, ForestTerrainConfig, ForestTreesConfig } from "@/lib/types";
@@ -15,6 +15,11 @@ import {
   type PathLateralDistanceSampler,
   type TerrainHeightSampler
 } from "./forestMath";
+import {
+  attachFoliageDepthPrepass,
+  isAlphaTestedCutout,
+  rendererGainsFromFoliageDepthPrepass
+} from "./foliageDepthPrepass";
 import { extractInstancedModelVariants, natureModelUrl, TREE_MODEL_CATALOG, type InstancedModelVariant } from "./forestModels";
 
 // Real GLB trees (Quaternius CC0 packs, see public/assets/nature/ATTRIBUTION.md),
@@ -92,6 +97,7 @@ type RenderBucket = {
   variant: InstancedModelVariant;
   instances: TreeInstance[];
   instancedMeshes: InstancedMesh[];
+  disposeDepthPrepasses: (() => void)[];
 };
 
 export function ForestTrees({ trees, terrain, season, terrainHeightSampler, pathLateralDistanceSampler }: ForestTreesProps) {
@@ -121,6 +127,7 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
   const loadedModels = useGLTF(modelUrls);
 
   const nodeModules = useNodeMaterialModules();
+  const drawsFoliageDepthFirst = useThree((state) => rendererGainsFromFoliageDepthPrepass(state.gl));
 
   const speciesModels = useMemo(() => {
     const variantsMap = new Map<string, InstancedModelVariant[]>();
@@ -243,6 +250,7 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
       if (!variant) {
         continue;
       }
+      const disposeDepthPrepasses: (() => void)[] = [];
       const instancedMeshes = variant.parts.map((part) => {
         const mesh = new InstancedMesh(part.geometry, part.material, instances.length);
         if (part.isFoliage) {
@@ -261,16 +269,32 @@ export function ForestTrees({ trees, terrain, season, terrainHeightSampler, path
         // shadow map is already rendered for the casting pass, so this buys
         // the picture back for one sample per fragment.
         mesh.receiveShadow = true;
+        if (nodeModules && drawsFoliageDepthFirst && isAlphaTestedCutout(part.material)) {
+          disposeDepthPrepasses.push(attachFoliageDepthPrepass(mesh, nodeModules));
+        }
         return mesh;
       });
-      buckets.push({ variant, instances, instancedMeshes });
+      buckets.push({ variant, instances, instancedMeshes, disposeDepthPrepasses });
     }
     return buckets;
-  }, [clearingRadius, pathLateralDistanceSampler, season, speciesModels, terrainHeightSampler, treelineRadius, trees]);
+  }, [
+    clearingRadius,
+    drawsFoliageDepthFirst,
+    nodeModules,
+    pathLateralDistanceSampler,
+    season,
+    speciesModels,
+    terrainHeightSampler,
+    treelineRadius,
+    trees
+  ]);
   /** The instance matrix and colour buffers belong to these meshes. */
   useEffect(() => {
     return () => {
       for (const bucket of renderBuckets) {
+        for (const disposeDepthPrepass of bucket.disposeDepthPrepasses) {
+          disposeDepthPrepass();
+        }
         for (const instancedMesh of bucket.instancedMeshes) {
           instancedMesh.dispose();
         }

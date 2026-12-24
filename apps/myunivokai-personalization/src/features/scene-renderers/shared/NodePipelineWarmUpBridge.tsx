@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useThree } from "@react-three/fiber";
+import { arrivalPipelineCompilationOf } from "./arrivalPipelineCompilation";
 import {
   NODE_PIPELINE_WARM_UP_SKIPPED,
   compileWithoutAdvancingTheNodeClock,
@@ -60,8 +61,10 @@ export function NodePipelineWarmUpBridge({ onSettled }: { onSettled: (report: No
       onSettledReference.current(report);
     };
 
-    if (!rendererCompilesPipelinesAsynchronously(renderer)) {
-      // The classic renderer. Settled immediately and synchronously: the caller
+    if (!rendererCompilesPipelinesAsynchronously(renderer) || arrivalPipelineCompilationOf(renderer)) {
+      // The classic renderer, or one whose real frames already create their
+      // pipelines asynchronously — all of them, where this walk reaches less
+      // than half. Settled immediately and synchronously: the caller
       // is waiting for this before it will draw, so an early return that
       // reported nothing would be a blank canvas.
       settle({ outcome: NODE_PIPELINE_WARM_UP_SKIPPED, milliseconds: 0 });

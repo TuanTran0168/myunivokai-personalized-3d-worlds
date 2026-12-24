@@ -149,3 +149,32 @@ func validWorldInput() WorldInput {
 		PreferredWorldStyle: "cosmic-galaxy",
 	}
 }
+
+// U+0000 is legal JSON and Postgres refuses it, so a world input that carries
+// one has to be turned away while there is still a caller to tell. Every
+// free-text field is listed, because one forgotten field is the whole defect.
+func TestWorldInputRefusesTextPostgresCannotStore(t *testing.T) {
+	const unstorableText = "before\x00after the character"
+	testCases := map[string]func(*WorldInput){
+		"nickname":    func(input *WorldInput) { input.Nickname = unstorableText },
+		"role":        func(input *WorldInput) { input.Role = unstorableText },
+		"goal":        func(input *WorldInput) { input.Goal = unstorableText },
+		"challenge":   func(input *WorldInput) { input.Challenge = unstorableText },
+		"interests.1": func(input *WorldInput) { input.Interests[1] = unstorableText },
+		"traits.2":    func(input *WorldInput) { input.Traits[2] = unstorableText },
+	}
+	for expectedField, corrupt := range testCases {
+		t.Run(expectedField, func(t *testing.T) {
+			input := validWorldInput()
+			corrupt(&input)
+			for validatorName, details := range map[string][]ValidationDetail{
+				"submission":        input.Validate(WorldFamilyUniverse),
+				"creation defaults": input.ValidateAsCreationDefaults(WorldFamilyUniverse),
+			} {
+				if len(details) != 1 || details[0].Field != expectedField {
+					t.Fatalf("%s: expected one detail for %s, got %#v", validatorName, expectedField, details)
+				}
+			}
+		})
+	}
+}

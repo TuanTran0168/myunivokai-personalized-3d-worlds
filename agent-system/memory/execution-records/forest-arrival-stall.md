@@ -1,7 +1,7 @@
 # Forest arrival stall on the node renderer — execution record
 
 > **Document status:** Historical record
-> **Last source review:** 2026-12-04
+> **Last source review:** 2026-12-24
 
 The round that followed the owner's report "forest cực kì đơ lag" ("the forest
 is extremely frozen and laggy") on `fix/fe/webgpu-runtime-stability`, after the
@@ -213,3 +213,285 @@ passed. Nothing in this change reaches the classic path at DPR 1.
   after the change, which proves nothing. The upstream fix (#34287) is in r186,
   whose GTAO regression (#34598) blacks out the forest at DPR < 2. Only r187+
   carries both fixes.
+
+---
+
+# Second round, 2026-12-23 — the pipelines themselves
+
+On `fix/fe/forest-arrival-smoothness`, after the owner asked for the rest of the
+lag to go. The round above left a 3.6-5 s stall and named two levers: sharing
+the shadow pass's programs, and three's asynchronous warm-up. **Neither was the
+answer.** The stall was about which thread compiled, not about how many programs
+there were.
+
+## Contradiction 3 — "three 0.185.1 offers no way to build them earlier"
+
+### What was predicted
+
+`nodePipelineWarmUp.ts`, about the shadow and post passes that `compileAsync`
+does not reach, as of `f640e77`:
+
+> Those pipelines are built on the first frame that draws them, and three
+> 0.185.1 offers no way to build them earlier.
+
+True, and read as "so they must block". They must not.
+
+### What was measured
+
+A Chrome trace of a direct forest open, same setup as above:
+
+- The page issued **116 `createRenderPipeline` calls in one frame**. They cost
+  the page 37 ms.
+- The GPU process's main thread then spent **about 8 s** (under tracing) in
+  `APICreateRenderPipeline` → `ShaderModuleD3D12::Compile` →
+  `CompileShaderDXC`. That thread also presents every frame of the browser,
+  which is why the loader froze too and why a CPU profile of the page showed
+  almost nothing.
+
+`createRenderPipelineAsync` compiles on worker threads instead. three only uses
+it when `createRenderPipeline( renderObject, promises )` receives an array, and
+`render()` passes null. An ordinary frame already skips a draw whose pipeline is
+not ready, so supplying the array is enough, and it reaches every pass.
+
+### What replaced it
+
+`arrivalPipelineCompilation.ts`, for every family, on the WebGPU backend, from
+the mount until the scene reports ready:
+
+1. Pipelines are requested asynchronously.
+2. A frame stops making first draws after 8 ms, so the node graph and WGSL of
+   the whole scene are no longer built in one task.
+3. Frustum culling is lifted, so an object behind the camera has its pipeline
+   before the camera turns to it.
+4. The scene is ready when a frame asked for nothing new and nothing is pending,
+   or after 10 s.
+
+PMREM and cube-camera targets are drawn once. A skipped draw there never comes
+back, so they keep the blocking call.
+
+### Result
+
+Production, DPR 2, real GPU. One run per column, so treat small differences as
+noise. "1 only" is step 1 without steps 2 and 3.
+
+```txt
+longest gap between frames      before     1 only     all
+direct forest open              5454 ms    891 ms     576 ms
+create page -> Forest           2830 ms    515 ms     115 ms
+Forest, second visit            1309 ms    539 ms      73 ms
+create page -> Universe          746 ms    188 ms      91 ms
+create page -> Ocean             194 ms    212 ms     212 ms
+worst frame orbiting forest   261-273 ms 218-273 ms  24-30 ms
+
+direct open, total frozen       7545 ms   2090 ms     764 ms
+loader, create page -> Forest    5.3 s      3.0 s     3.3 s
+```
+
+- The 576 ms gap is the page starting, before any canvas exists.
+- The ocean's 212 ms gap contains no graphics call. It is not this problem.
+- Before, the direct open revealed the scene and then froze for 5.2-6.3 s in
+  full view. After, the largest gap following the reveal was 73-85 ms.
+
+These figures predate one last fix, to the clock of the 10 s ceiling (below). It
+only acts when that ceiling is reached, but the frame gaps were **not measured
+again after it**: a game was holding the GPU at 97-100 %.
+
+What did run on the final code:
+- Type check, lint, 1165 unit tests.
+- `webgpu` project on the real GPU: 24 passed. `world-change-cost`,
+  `renderer-lifetime` and `graphics-host-recovery` go through the new arrival.
+  The still specs do not: they use the parity harness, which excludes it.
+- `desktop` project on SwiftShader: 11 passed, 1 failed. `scene-still-capture`,
+  forest-world on webgl, times out at 300 s waiting for the canvas to be stable.
+  It failed twice here and **fails identically on `f640e77`**, so it is not this
+  change. The round above called it a one-off because its rerun passed.
+
+### Tried and rejected
+
+- **Replacing `_handleObjectFunction`**, the seam `compileAsync` swaps.
+  `_renderScene` reassigns it at the start of every render, so the replacement
+  would never run. The hook is on `_renderObjectDirect`.
+- **Counting the 10 s ceiling from the mount.** On a slow connection the model
+  downloads alone would use it up, and the scene would be shown with everything
+  still to compile. It counts from the first frame that could ask for a pipeline.
+
+## What is still open after the second round
+
+- **The canvas still drops from 2880x1800 on a direct forest open**, long after
+  the arrival. Answered in the third round below: the scene is too heavy at DPR 2.
+- **Snow is drawn black on the node renderer**, before and after this change.
+  Fixed in the third round below, which also corrects the cause guessed here at
+  first: a missing `normal` attribute.
+- three r187 carries both #34287 and the #34609 fix, and shares InstancedMesh
+  programs. It still does not compile shadow or post passes asynchronously. The
+  upgrade also changes bloom and ambient occlusion output, so it needs the
+  owner's eye.
+
+---
+
+# Third round, 2026-12-23 — black snow, and the measurement that was owed
+
+On `fix/fe/forest-snow-black`, from `staging` at `8bbb194`.
+
+## Contradiction 4 — the normals belong to the surface whose depth is there
+
+### What was predicted
+
+`NodePostEffects.tsx`, above the scene pass, as of `8bbb194`:
+
+> GTAO needs depth AND normals, and a multiple-render-target pass is the only way
+> to get the normals without drawing the scene twice
+
+True, and it left out that the two have to describe the same surface. The second
+round then guessed that the flakes were black because their quads carry no
+`normal` attribute. That was wrong too.
+
+### What was found
+
+The chain was made to show one attachment at a time, on the winter forest of the
+create page:
+
+| Attachment | A snowflake is |
+|---|---|
+| Scene colour | white, as intended |
+| Normal | a black hole |
+| Ambient occlusion | the same black hole |
+
+- An MRT output with no blend mode is written **unblended**. A transparent draw
+  with `depthWrite: false` replaced the normal and left the depth of whatever
+  was behind it.
+- A flake's normal is a normalised zero. three derives it from how the view
+  position changes across the quad, and `PointsNodeMaterial` gives all four
+  corners the same view position. An ordinary `Sprite` has no `normal` attribute
+  either and gets a valid normal, which is what rules the attribute out.
+- The halo around each lantern had been doing the same with a valid normal: a
+  rectangle of wrong normals over the trees behind it. Nobody had reported it.
+
+### What replaced it
+
+`occlusionNormalOutput.ts`: a transparent draw that leaves no depth leaves no
+normal. That covers snow, rain, clouds, halos, light shafts and fireflies
+without touching any of them.
+
+### Tried and rejected
+
+- **Giving the flakes a `normal` attribute.** It would hide the black and keep
+  the foreign normal.
+- **Multiplying the normal by zero.** Not a number times zero is not a number.
+- **A material's own `mrtNode`.** three takes the blend mode from the pass's MRT,
+  not from the merged one, so it would still be written unblended.
+
+### Result
+
+Snow is white and the occlusion behind the halo is back, on the dev server and
+the production build. On the real GPU, 24 of 24 `webgpu` specs pass, and the
+create page presents 165-167 frames a second after every world change, as before.
+
+## The canvas drop, measured on an idle GPU
+
+Three direct forest opens, production, DPR 2, nothing else on the GPU:
+
+| Run | Standing still, 2880x1800 | Canvas once orbiting | Longest gap on arrival |
+|---|---|---|---|
+| 1 | 65.0 fps | 2520x1575 | 273 ms |
+| 2 | 63.6 fps | 2520x1575 | 430 ms |
+| 3 | 62.7 fps | 2160x1350 | 321 ms |
+
+**It drops every time.** The adaptive controller is right: the median frame is
+18 ms standing still, so this scene does not hold 60 fps at full resolution. It is
+not the arrival, and it is not a misread stall. The first round's "2880x1800
+throughout every run" does not hold.
+
+The arrival column also settles what the second round could not re-measure: the
+final code has no multi-second gap.
+
+## What is still open after the third round
+
+- **Making the direct-open forest cheaper at DPR 2**, so that it keeps its
+  resolution. The create page's forest is lighter and stays at 2880x1800.
+- **Single dark texels in the ambient occlusion of the lake.** The normals there
+  are smooth and nothing transparent writes them, so they come from the occlusion
+  pass itself. They were there before this change. The cause is not known.
+
+---
+
+# Fourth round, 2026-12-24 — what the direct-open forest spends a frame on
+
+On `fix/fe/forest-frame-cost`, stacked on `fix/fe/forest-snow-black`.
+
+## Contradiction 5 — the cost is per pixel, not per triangle
+
+### What was predicted
+
+The scene submits 6.5 million triangles a frame and three culls an instanced mesh
+as a whole, never per instance. So the plan was to cull the trees behind the
+camera.
+
+### What was measured
+
+Production build, RTX 4060 Laptop, 2880x1800, milliseconds of GPU per frame from
+timestamp queries. Halving the pixel ratio took the frame from 12.4 to 5.5 ms with
+the same triangles. The work is in the pixels:
+
+| Pass | ms |
+|---|---|
+| Scene, 4 samples | 7.3-7.8 |
+| Ambient occlusion, half resolution | 2.1 |
+| Shadow map | 1.4-1.5 |
+| Everything else | about 0.9 |
+
+Hiding the alpha-tested foliage took 3.4 ms off the scene pass: leaf cards being
+lit and then covered by nearer leaf cards.
+
+### What replaced it
+
+`foliageDepthPrepass.ts`: the near canopy is drawn into depth first by a material
+that only reads the leaf's alpha, so the lit shader runs for the nearest card only.
+
+### Result
+
+| | Before | After |
+|---|---|---|
+| Scene pass, same page, switched on and off | 7.3-7.6 ms | 5.8-6.0 ms |
+| Whole frame, same runs | 11.8-12.3 ms | 10.3-10.5 ms |
+| Direct open standing still, 3 runs | 65.0 / 63.6 / 62.7 fps | 72.8 / 71.1 / 70.2 fps |
+| Canvas once orbiting, 3 runs | 2520, 2520, 2160 wide | 2520, 2520, 2520 wide |
+
+The picture is the same. With the clock held still, on and off differ by 18-26 of
+5.2 million pixels and by at most 2 of 255, as much as two captures of the same
+state differ. That is three camera angles; with the other tree species in the
+fixture, two more angles differ by 3 values and by 0.
+
+On the real GPU, 76 of 76 browser specs pass, and the create page still presents
+166-167 frames a second after every world change.
+
+**It does not finish the job.** The canvas still gives back one step in an orbit.
+The heaviest direction costs 12.2 ms with the prepass, and on this 165 Hz display
+a frame over 12.1 ms waits for a third refresh, which is 55 fps.
+
+## Tried and rejected
+
+- **Trunks, ground, plain or distant belt in the prepass too**, in several orders:
+  no further gain.
+- **Sorting instances near to far:** no gain.
+- **An 8-bit normal attachment:** no gain, 10.4 ms against 10.0-10.6 ms.
+- **A two-channel normal attachment** looked 1.2 ms cheaper. It was not: its
+  pipelines for blended materials failed validation, so those objects were missing.
+  Anyone repeating this has to read the console, not only the timer.
+
+## A trap in the timer
+
+three never clears `timestampQueryPool.timestamps`, so summing it averages in every
+earlier frame. The first two experiments of this round were diluted that way and
+were thrown out. Clear the map before each read.
+
+## What is still open after the fourth round
+
+Each of these would change the picture, so none was done:
+
+- **The birch canopy is blended rather than cut out** (`tree-birch-1.glb`, 66 instances, 10,806
+  triangles each, `alphaTest` 0 with depth writes on): 0.60 ms. Its fully
+  transparent texels also write depth, so they hide leaves behind them.
+- **The lake surface:** 0.54 ms.
+- **Ambient occlusion and the shadow map:** 2.1 and 1.4 ms, not examined.
+- The single dark texels in the lake's occlusion, from the third round.

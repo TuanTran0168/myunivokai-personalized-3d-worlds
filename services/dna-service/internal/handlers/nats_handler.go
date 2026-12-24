@@ -104,7 +104,17 @@ func (handler *NATSHandler) HandleGenerationFailure(ctx context.Context, message
 		return fmt.Errorf("%w: %s", ErrInvalidGenerateCommand, validationDetails[0].Message)
 	}
 	envelope.Data.Input = normalizedInput
-	return handler.generationService.FailGeneration(ctx, envelope)
+	// The caller of this method retries until it succeeds, on the one goroutine
+	// that reads generate commands. An input the database will always refuse
+	// must therefore be reported as invalid, or that one command stops every
+	// command behind it.
+	if err := handler.generationService.FailGeneration(ctx, envelope); err != nil {
+		if errors.Is(err, repositories.ErrUnstorableInput) {
+			return fmt.Errorf("%w: %w", ErrInvalidGenerateCommand, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (handler *NATSHandler) HandleFamilyResult(ctx context.Context, message *nats.Msg) error {
